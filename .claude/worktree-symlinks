@@ -3,13 +3,13 @@
 # Blank lines and lines starting with # are ignored.
 
 # Shared secrets — all worktrees use the same API keys
-.env
+backend/.env
 
 # Shared vector store — all worktrees read/write the same Chroma DB
-chroma_db
+backend/chroma_db
 
 # Shared Phoenix traces
-phoenix_traces
+backend/phoenix_traces
 
 # Shared uploaded PDFs and golden dataset
-data
+backend/data

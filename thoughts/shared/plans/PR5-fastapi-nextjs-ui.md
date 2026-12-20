@@ -7,6 +7,26 @@
 
 ---
 
+## Amendment (monorepo + BFF + coverage gate)
+
+This amendment **supersedes** the file paths, Assumption 3 and the CORS and proxy details below. Everything else stands.
+
+| Change | Detail |
+|---|---|
+| Two-service layout | The Python code moved into `backend/` (modules stay top-level there: `api/`, `graph/`, `ingest.py`, `observability.py`, `eval.py`, `tests/`, `data/`). `frontend/` is unchanged in location. A root `package.json` (npm workspace over `frontend/`) provides `dev:backend`, `dev:frontend`, `test`, `typecheck`, `build`. Files were moved with `git mv`, so history follows. |
+| True BFF | The browser calls only Next.js route handlers (`frontend/app/api/{health,ingest,query}/route.ts`). The `next.config` rewrite proxy is removed. Handlers validate input, call FastAPI through `lib/server/backend.ts`, map responses to view models (`lib/server/views.ts`, `lib/types.ts`) and map errors to `{error}` with 400/422 pass-through, 502 and 504. |
+| Backend locked to the BFF | CORS and `FRONTEND_ORIGINS` are removed. If `BACKEND_API_KEY` is set, FastAPI requires a matching `X-API-Key` on every route (constant-time compare). The BFF sends it from a server-only env var. |
+| BFF limits | Question 1–2000 characters; at most 20 files of 25 MB each; PDFs only (rejected files are reported in `failed` without calling the backend). |
+| Response contract | Browser-facing shape is camelCase view models (`answer`, `chunks[].pageLabel`, `chunks[].passed`, ...), not the raw backend shape. |
+| 95% coverage gate | Backend: `pytest-cov` with branch coverage, `--cov-fail-under=95` (`backend/pyproject.toml`). Frontend: Vitest + v8 coverage with 95% thresholds on lines, statements, functions and branches. Both currently at 100%. |
+| Frontend test stack | Vitest 3, Testing Library, jsdom (components) and node environment (route handlers). Vitest is pinned to 3.x because Vitest 5 pulls in a native bundler that failed to install on Windows. |
+
+New tasks added by the amendment: **T9** move to `backend/` and add root workspace; **T10** BFF route handlers and server modules; **T11** frontend tests and coverage gate; **T12** backend coverage additions (auth, lifespan, ingest/graph edge cases).
+
+Verified by a live smoke test: the real FastAPI app (graph and Phoenix stubbed) with `BACKEND_API_KEY` set, plus the real `next start`. A direct backend call without the key returned 401; BFF health, query, blank-query (400) and mixed PDF/non-PDF ingest all behaved as specified.
+
+---
+
 ## What This PR Does
 
 This PR replaces the `app.py` stub with a FastAPI backend and adds a Next.js frontend. The backend (`api/main.py`) is a thin HTTP layer over `ingest_pdfs()` and `build_graph()`. It exposes `GET /api/health`, `POST /api/ingest` and `POST /api/query`, and starts Phoenix and compiles the graph once in the FastAPI lifespan. The frontend (`frontend/`) provides drag-and-drop PDF upload with green/yellow/red per-file results, a question box, the final answer, and a collapsible Debug / Trace panel. The panel shows each retrieved chunk's source, page, score and reason, the reformulated query, and the iteration count.

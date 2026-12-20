@@ -6,34 +6,45 @@ Guidance for AI coding agents working in this repo. For the product overview see
 
 An agentic Corrective-RAG (CRAG) pipeline over a closed PDF corpus. LangGraph state machine: `retrieve → grade_documents → (generate | reformulate_query → retrieve | not_found)`. Arize Phoenix for tracing, Ragas for evaluation, FastAPI for the backend, Next.js for the UI.
 
+## Repository layout
+
+One repo, two services, driven from the root `package.json` (npm workspace over `frontend/`).
+
+```
+backend/    Python: FastAPI + LangGraph. Modules are top-level inside backend/
+            (api/, graph/, ingest.py, observability.py, eval.py, tests/). Run Python from backend/.
+frontend/   Next.js (App Router, TypeScript): the UI and the BFF (app/api/*/route.ts)
+```
+
 ## Current state
 
-| Area | File(s) | State |
+| Area | Location | State |
 |---|---|---|
-| Ingestion | `ingest.py` | Implemented |
-| State schema | `graph/state.py` | Implemented |
-| Nodes and routing | `graph/nodes.py` | Implemented |
-| Graph assembly | `graph/graph.py` | Implemented |
-| Observability | `observability.py` | Implemented |
-| FastAPI backend | `api/main.py`, `app.py` | Implemented (PR #5, `feat/fastapi-nextjs-ui`) |
-| Next.js UI | `frontend/` | Implemented (PR #5) |
-| Ragas eval | `eval.py` | **Stub** (PR #6, `feat/ragas-eval`) |
+| Ingestion, graph, observability | `backend/ingest.py`, `backend/graph/`, `backend/observability.py` | Implemented |
+| FastAPI HTTP layer | `backend/api/main.py`, `backend/app.py` | Implemented (PR #5) |
+| Next.js UI + BFF | `frontend/` | Implemented (PR #5) |
+| Ragas eval | `backend/eval.py` | **Stub** (PR #6, `feat/ragas-eval`) |
 
 Work is split into one PR per branch. The order and dependencies are in `agentic-crag-pipeline.csv`. Per-PR specs are in `issues/2026/06/agentic-crag-pipeline/`. Stay in scope of the PR you are on, and don't implement a stub that belongs to a later PR.
 
 ## Commands
 
+Run from the repo root:
+
 ```bash
-pip install -r requirements.txt   # Python 3.11
-pytest                            # all tests; no network or API key needed
-pytest tests/test_graph.py -k route
-uvicorn app:app --reload --port 8000   # backend (also starts Phoenix)
-cd frontend && npm install && npm run dev   # UI on :3000
-cd frontend && npm run typecheck && npm run build
-python eval.py                    # not yet functional
+npm install                  # frontend workspace
+npm run setup:backend        # pip install -r backend/requirements-dev.txt
+npm run dev:backend          # FastAPI :8000 (starts Phoenix :6006)
+npm run dev:frontend         # Next.js :3000
+npm test                     # backend pytest + frontend vitest, both with the 95% coverage gate
+npm run test:backend         # cd backend && python -m pytest
+npm run test:frontend        # vitest run --coverage
+npm run typecheck && npm run build
 ```
 
-Copy `.env.example` to `.env`. Required: `OPENAI_API_KEY`. Optional: `CHROMA_PERSIST_DIR`, `PHOENIX_PORT`, `PHOENIX_TRACE_DIR`, `FRONTEND_ORIGINS`, `UPLOAD_DIR`. Frontend: `API_URL` (see `frontend/.env.example`).
+Single backend test: `cd backend && python -m pytest tests/test_graph.py -k route --no-cov`. Single frontend test: `npm exec -w frontend -- vitest run tests/routes.test.ts`.
+
+Config: copy `backend/.env.example` to `backend/.env` (required: `OPENAI_API_KEY`) and `frontend/.env.example` to `frontend/.env.local`. Set the same `BACKEND_API_KEY` in both to lock the backend to the BFF.
 
 ## Architecture invariants
 
@@ -48,42 +59,52 @@ Don't change these without updating the PRD and tests:
 - **`generate`** pairs `retrieved_docs` with `grade_results` by index (`zip`). Keep the two lists aligned.
 - **`not_found`** refusal format is fixed: `I couldn't find relevant information in the knowledge base. (Best relevance score: {score:.2f} — reason: '{reason}')`. Tests assert this string.
 - **No web-search fallback.** The corpus is closed.
-- **Chroma collection** is `crag_corpus`. It is defined separately in `ingest.py` and `graph/nodes.py`, so change both together.
+- **Chroma collection** is `crag_corpus`. It is defined separately in `backend/ingest.py` and `backend/graph/nodes.py`, so change both together.
 - **Dedup** is by SHA256 of raw file bytes, stored as `doc_hash` metadata. It is not filename-based.
 - **Chunking:** `RecursiveCharacterTextSplitter`, 1000 / 200, in **characters** (the PRD says tokens, but the code uses characters). Chunk metadata is `source`, `doc_hash` and `page` (0-based).
 - **Ingestion** never raises on a bad file. It records `"<name>: <reason>"` in `IngestResult.failed` and continues with the batch.
 - **Observability:** `setup_observability()` must stay idempotent and be called once at app startup. Instrumentation is automatic via `LangChainInstrumentor`, so don't add manual span wrapping unless the PRD asks for it. Phoenix uses `notebook_environment="streamlit"` (a leftover from the Streamlit design; a test asserts it, so change both together if you revisit it). `api/main.py` calls `setup_observability()` in the FastAPI lifespan.
 
-## API and frontend
+## Backend HTTP layer
 
-- `api/main.py` is a thin layer over `ingest_pdfs` and `build_graph()`. Keep business logic in `ingest.py` and `graph/`.
+- `backend/api/main.py` is a thin layer over `ingest_pdfs` and `build_graph()`. Keep business logic in `ingest.py` and `graph/`.
 - Endpoints are sync `def` so FastAPI runs the blocking LangChain calls in its threadpool. Don't make them `async def` without moving the calls off the event loop.
-- `/api/query` pairs `retrieved_docs` with `grade_results` by index, then returns them as `documents`. Each query is stateless.
+- Every route requires `X-API-Key` when `BACKEND_API_KEY` is set (`require_api_key` dependency, constant-time compare). There is deliberately **no CORS**: only the BFF calls this service.
+- `/api/query` pairs `retrieved_docs` with `grade_results` by index. Each query is stateless.
 - Uploaded filenames are reduced to their basename and only `.pdf` is accepted.
-- The frontend (`frontend/`, Next.js App Router, TypeScript) proxies `/api/*` to FastAPI via `rewrites` in `next.config.mjs`. API types are in `frontend/lib/api.ts`; keep them in sync with the Pydantic models in `api/main.py`.
-- API tests (`tests/test_api.py`) use `TestClient` without the lifespan, so Phoenix isn't started.
+
+## Frontend: Next.js as a BFF
+
+- **The browser only calls `/api/*` on its own origin** (`frontend/lib/client.ts`). It must never call FastAPI, and nothing may be `NEXT_PUBLIC_*` for backend config. `BACKEND_URL` and `BACKEND_API_KEY` are read only in `lib/server/backend.ts`.
+- `lib/server/**` is server-only. Import it from `app/api/**/route.ts` only, never from components or `lib/client.ts`.
+- Route handlers do four things: validate input (`lib/server/limits.ts`), call `backendFetch`, map the result with `lib/server/views.ts`, and convert errors with `toErrorResponse`. Errors are always `{error: string}`; backend 400/422 pass through, everything else becomes 502 (unreachable or backend fault) or 504 (timeout). Never forward raw backend stack traces or unknown error messages.
+- Next.js only allows HTTP-method exports (and config like `dynamic`) from `route.ts`. Put constants and helpers in `lib/`.
+- View models live in `lib/types.ts` and are the contract between BFF and UI. When the backend response shape changes, update the Pydantic models in `backend/api/main.py`, the raw types and mappers in `lib/server/views.ts`, and the tests together.
+- `PASS_THRESHOLD` in `lib/server/views.ts` mirrors `GRADE_THRESHOLD` in `backend/graph/nodes.py`. Change both or neither.
 
 ## Known gaps
 
 - Only the latest `reformulated_query` is kept in state, so the debug panel shows original → latest, not every intermediate reformulation.
 
 - The PRD asks for `GradeResult.score` and `reason` as **Phoenix span attributes**. Only auto-instrumentation is in place, so this is not done explicitly yet.
-- `.env.example` and `.gitignore` already cover `chroma_db/`, `phoenix_traces/` and `data/golden_dataset.json`. Never commit these or `.env`.
+- `.gitignore` already covers `backend/chroma_db/`, `backend/phoenix_traces/`, `backend/data/golden_dataset.json`, `.env*` and uploads. Never commit these.
+- Frontend vitest runs with `coverage.all: false` because Windows reports files under two drive-letter casings and produces phantom 0% rows. Every source file is imported by a test; keep it that way.
 
 ## Pinned dependencies
 
-Versions are pinned to minor series in `requirements.txt` (`langgraph==0.2.*`, `chromadb==0.5.*`, `arize-phoenix==4.*`, `ragas==0.1.*`, and others). LangGraph 0.1 → 0.2 changed the compile and conditional-edge APIs. Don't bump pins without checking them. `build_graph()` has an `Any` return type because the compiled graph class isn't public in 0.2.x.
+Versions are pinned to minor series in `backend/requirements.txt` (`langgraph==0.2.*`, `chromadb==0.5.*`, `arize-phoenix==4.*`, `ragas==0.1.*`, and others). LangGraph 0.1 → 0.2 changed the compile and conditional-edge APIs. Don't bump pins without checking them. `build_graph()` has an `Any` return type because the compiled graph class isn't public in 0.2.x.
 
 ## Testing conventions
 
 - Test observable behavior (inputs and outputs), not prompts or internals.
-- Mock LLMs, `OpenAIEmbeddings` and Phoenix. Tests must run offline with no API key.
-- Tests live in `tests/`: `test_ingest.py`, `test_graph.py`, `test_observability.py`, `test_api.py`. Add `eval.py` tests with PR #6: the pass/fail table, plus a guard that the thresholds equal Faithfulness 0.85, Context Recall 0.80, Answer Relevancy 0.80 and Context Precision 0.75.
+- Mock LLMs, `OpenAIEmbeddings`, Phoenix and HTTP. Tests must run offline with no API key.
+- **Coverage gate: 95% on both services**, enforced by the test commands (`--cov-fail-under=95` with branch coverage in `backend/pyproject.toml`; thresholds in `frontend/vitest.config.mts`). Both are at 100% today. Don't lower the gates or add `pragma: no cover` / ignore comments to pass them; write the test.
+- Backend tests: `backend/tests/` (`test_ingest.py`, `test_graph.py`, `test_observability.py`, `test_api.py`). Frontend tests: `frontend/tests/` (`routes`, `backend-client`, `views`, `client`, `components`). Route-handler and server-client tests use `// @vitest-environment node`; component tests use jsdom. Add `eval.py` tests with PR #6: the pass/fail table, plus a guard that the thresholds equal Faithfulness 0.85, Context Recall 0.80, Answer Relevancy 0.80 and Context Precision 0.75.
 - Add or update tests with every behavior change. Run `pytest` before committing.
 
 ## Code style
 
-- Python 3.11, `from __future__ import annotations` at the top of modules.
+- Python 3.10+ (3.11 target), `from __future__ import annotations` at the top of modules.
 - Type hints throughout. Docstrings state the return contract (see existing nodes).
 - Keep modules small and single-purpose. Don't add dependencies without a reason in the PRD or the PR spec.
 

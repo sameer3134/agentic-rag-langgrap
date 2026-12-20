@@ -1,10 +1,27 @@
 # Agentic CRAG Pipeline
 
-A self-correcting RAG pipeline over a closed corpus of PDFs, built on the **Corrective RAG (CRAG)** pattern with LangGraph. Retrieved chunks are graded for relevance *before* generation. If nothing passes, the query is reformulated and retried (up to 2 times). If that fails too, the pipeline returns an honest "not found" instead of hallucinating. Every node, LLM call and retrieval is traced in Arize Phoenix. A FastAPI backend and a Next.js frontend sit on top.
+A self-correcting RAG pipeline over a closed corpus of PDFs, built on the **Corrective RAG (CRAG)** pattern with LangGraph. Retrieved chunks are graded for relevance *before* generation. If nothing passes, the query is reformulated and retried (up to 2 times). If that fails too, the pipeline returns an honest "not found" instead of hallucinating. Every node, LLM call and retrieval is traced in Arize Phoenix.
 
-> **Status:** work in progress, delivered as a stack of PRs (see [Roadmap](#roadmap)). Ingestion, the CRAG graph and observability are implemented. The FastAPI backend and Next.js UI are implemented. Ragas evaluation (`eval.py`) is still a stub.
+The repo is one package with two services: a **FastAPI backend** that owns the pipeline, and a **Next.js frontend** that acts as a **BFF** (backend-for-frontend), so the browser never talks to FastAPI directly.
 
-## How it works
+> **Status:** ingestion, the CRAG graph, observability, the API and the UI are implemented. Ragas evaluation (`backend/eval.py`) is still a stub (PR #6).
+
+## Architecture
+
+```
+ Browser ──► Next.js (frontend/) ──────────────► FastAPI (backend/) ──► Chroma, OpenAI
+            React UI + BFF route handlers        LangGraph CRAG          │
+            /api/health /api/ingest /api/query   /api/* + X-API-Key      └──► Phoenix :6006
+```
+
+**Why a BFF?** The browser only sees `/api/*` on the Next.js origin. The BFF:
+
+- keeps the backend URL and the `BACKEND_API_KEY` secret server-side, so FastAPI needs no CORS and is not reachable by browsers;
+- validates input (blank or over-long questions, non-PDFs, file count and size) before it reaches the backend;
+- reshapes backend responses into UI view models (`answer`, `chunks[].pageLabel`, `chunks[].passed`, ...);
+- maps failures to safe messages: backend down → 502, timeout → 504, backend internals are never leaked.
+
+## How the pipeline works
 
 ```
                  ┌──────────┐     ┌─────────────────┐
@@ -23,148 +40,110 @@ A self-correcting RAG pipeline over a closed corpus of PDFs, built on the **Corr
 | Node | What it does | Model |
 |---|---|---|
 | `retrieve` | Top-5 similarity search in Chroma, using the reformulated query if set | `text-embedding-3-small` |
-| `grade_documents` | Scores each chunk 0.0–1.0 via structured output (`relevant`, `score`, `reason`). `relevant` is recomputed in Python as `score >= 0.7`; the LLM's own flag is not trusted | `gpt-4o-mini` |
+| `grade_documents` | Scores each chunk 0.0–1.0 via structured output. `relevant` is recomputed in Python as `score >= 0.7`; the LLM's own flag is not trusted | `gpt-4o-mini` |
 | `reformulate_query` | Rewrites the query using the `reason` from the best-scoring failed chunk; increments `iteration_count` | `gpt-4o-mini` |
 | `generate` | Answers using **only** chunks scoring ≥ 0.7 | `gpt-4o` |
 | `not_found` | Returns a refusal containing the best score and the judge's reason | none |
 
-**Routing** (`route_after_grading`, a pure function):
+Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generate`; none pass and `iteration_count < 2` → `reformulate_query`; otherwise → `not_found`. There is no web-search fallback.
 
-- any chunk ≥ 0.7 → `generate`
-- none pass and `iteration_count < 2` → `reformulate_query`
-- none pass and `iteration_count >= 2` → `not_found`
-
-There is no web-search fallback. Answers come from the ingested PDFs only.
-
-## Project layout
+## Repository layout
 
 ```
-app.py              ASGI entry point (re-exports the FastAPI app)
-api/main.py         FastAPI app: /api/health, /api/ingest, /api/query
-frontend/           Next.js UI: upload, ask, debug/trace panel
-ingest.py           PDF ingestion: hash, dedup, chunk, embed, store
-eval.py             Ragas evaluation script (stub, PR #6)
-observability.py    Phoenix launch + LangChain auto-instrumentation
-graph/
-  state.py          CRAGState and GradeResult TypedDicts
-  nodes.py          Node functions and route_after_grading
-  graph.py          build_graph(): StateGraph assembly
-tests/              pytest suites for ingest, graph, observability and API
-data/uploads/       Uploaded PDFs (contents git-ignored)
-PRD-agentic-crag-pipeline.md   Full product requirements
+package.json            Root: npm workspace + scripts that drive both services
+backend/                Python service (FastAPI + LangGraph)
+  app.py                ASGI entry point (uvicorn app:app)
+  api/main.py           HTTP layer: /api/health, /api/ingest, /api/query, API-key check
+  graph/                state.py, nodes.py, graph.py (the CRAG state machine)
+  ingest.py             PDF ingestion: hash, dedup, chunk, embed, store
+  observability.py      Phoenix launch + LangChain auto-instrumentation
+  eval.py               Ragas evaluation (stub, PR #6)
+  tests/                pytest suites (coverage gate: 95%)
+  data/uploads/         Uploaded PDFs (contents git-ignored)
+  pyproject.toml        pytest + coverage config
+  requirements*.txt     Runtime and dev dependencies
+frontend/               Next.js service (UI + BFF)
+  app/page.tsx          The page
+  app/api/*/route.ts    BFF route handlers: health, ingest, query
+  components/           UploadSection, QuerySection, DebugPanel, StatusList
+  lib/client.ts         Browser → BFF client
+  lib/server/           Server-only: backend client, view mappers, limits, error helpers
+  lib/types.ts          View-model types shared by BFF and UI
+  tests/                Vitest suites (coverage gate: 95%)
+PRD-agentic-crag-pipeline.md   Product requirements
 issues/                        Per-PR implementation specs
-agentic-crag-pipeline.csv      PR map and dependency order
+thoughts/                      Plans, PR notes, reviews
 ```
 
 ## Setup
 
-Requires Python 3.11 and an OpenAI API key.
+Requires Python 3.10+ (3.11 recommended), Node 18.18+ (tested on 22) and an OpenAI API key.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-cp .env.example .env             # then set OPENAI_API_KEY
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+npm install                    # installs the frontend workspace
+npm run setup:backend          # pip install -r backend/requirements-dev.txt
 
-cd frontend && npm install       # Node 18.18+ (tested on 22)
+cp backend/.env.example backend/.env       # set OPENAI_API_KEY
+cp frontend/.env.example frontend/.env.local
 ```
 
-### Environment variables
+### Configuration
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `OPENAI_API_KEY` | none (required) | Embeddings, grader and generator |
-| `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence directory |
-| `PHOENIX_PORT` | `6006` | Phoenix UI port |
-| `PHOENIX_TRACE_DIR` | `./phoenix_traces` | Trace persistence directory |
-| `FRONTEND_ORIGINS` | `http://localhost:3000` | Comma-separated CORS origins for the API |
-| `UPLOAD_DIR` | `data/uploads` | Where uploaded PDFs are saved |
+| Service | Variable | Default | Purpose |
+|---|---|---|---|
+| backend | `OPENAI_API_KEY` | none (required) | Embeddings, grader, generator |
+| backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence (relative to `backend/`) |
+| backend | `PHOENIX_PORT` | `6006` | Phoenix UI port |
+| backend | `PHOENIX_TRACE_DIR` | `./phoenix_traces` | Trace persistence |
+| backend | `UPLOAD_DIR` | `data/uploads` | Where uploaded PDFs are saved |
+| backend | `BACKEND_API_KEY` | empty | If set, every `/api` request needs a matching `X-API-Key` |
+| frontend | `BACKEND_URL` | `http://localhost:8000` | Where the BFF reaches FastAPI (server-side only) |
+| frontend | `BACKEND_API_KEY` | empty | Sent by the BFF as `X-API-Key`; must match the backend |
 
-The frontend reads `API_URL` (default `http://localhost:8000`, see `frontend/.env.example`) and proxies `/api/*` to it.
+Nothing in the frontend is `NEXT_PUBLIC_*`, so no backend detail reaches the browser. Set the same random `BACKEND_API_KEY` on both sides to lock the backend to the BFF.
 
-## Usage
-
-### Ingest PDFs
-
-```python
-from pathlib import Path
-from ingest import ingest_pdfs
-
-result = ingest_pdfs([Path("data/uploads/paper.pdf")])
-print(result.ingested, result.skipped, result.failed)
-```
-
-- Each file is hashed (SHA256 of the raw bytes). Re-ingesting identical bytes is a no-op and the file is reported in `skipped`, even if it was renamed.
-- Text is split with `RecursiveCharacterTextSplitter` (1000 characters, 200 overlap) page by page. Chunks carry `source`, `doc_hash` and `page` (0-based) metadata.
-- Corrupt, password-protected and scanned (no extractable text) PDFs go in `failed` with a reason. The rest of the batch continues.
-
-### Query the graph
-
-```python
-from observability import setup_observability
-from graph.graph import build_graph
-
-setup_observability()            # Phoenix UI at http://localhost:6006
-graph = build_graph()
-
-state = graph.invoke({
-    "query": "What chunk size works best?",
-    "reformulated_query": None,
-    "retrieved_docs": [],
-    "grade_results": [],
-    "final_answer": None,
-    "iteration_count": 0,
-})
-print(state["final_answer"])
-```
-
-Each invocation is stateless. There is no chat history.
-
-### Observability
-
-`setup_observability()` is idempotent. It launches Phoenix in-process and calls `LangChainInstrumentor().instrument()`, so LangGraph nodes, LLM calls and Chroma retrievals appear as spans without manual wrapping. Traces persist to `PHOENIX_TRACE_DIR`.
-
-### Run the app
+## Run
 
 ```bash
-# terminal 1: API on :8000 (also starts Phoenix on :6006)
-uvicorn app:app --reload --port 8000
-
-# terminal 2: UI on :3000
-cd frontend && npm run dev
+npm run dev:backend      # FastAPI on :8000, also starts Phoenix on :6006
+npm run dev:frontend     # Next.js on :3000
 ```
 
-Open http://localhost:3000. Upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. Interactive API docs are at http://localhost:8000/docs.
+Open http://localhost:3000. Upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. FastAPI's own docs are at http://localhost:8000/docs (they require the API key if one is configured).
+
+### HTTP API
+
+Browser-facing (BFF, `frontend/app/api/*`):
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/health` | Liveness and Phoenix URL |
-| `POST /api/ingest` | Multipart `files[]` (PDFs). Returns `{ingested, skipped, failed}` |
-| `POST /api/query` | `{"query": "..."}`. Returns the answer plus `documents` (source, page, score, reason), `reformulated_query` and `iteration_count` |
+| `GET /api/health` | `{status, phoenixUrl}` |
+| `POST /api/ingest` | Multipart `files[]`: PDFs only, max 20 files of 25 MB. Returns `{ingested, skipped, failed}` |
+| `POST /api/query` | `{"query": "..."}`, 1–2000 chars. Returns `{answer, originalQuery, reformulatedQuery, iterations, chunks[]}`. Errors are `{error}` |
 
-### Evaluation (planned)
+Internal (FastAPI, `backend/api/main.py`): `GET /api/health`, `POST /api/ingest`, `POST /api/query`, called only by the BFF.
 
-```bash
-python eval.py           # PR #6: not yet implemented
-```
+### Ingestion behaviour
 
-The evaluation plan: ~50 synthetic Q&A pairs from Ragas `TestsetGenerator` (cached in `data/golden_dataset.json`), scored against these thresholds:
-
-| Metric | Threshold |
-|---|---|
-| Faithfulness | ≥ 0.85 |
-| Context Recall | ≥ 0.80 |
-| Answer Relevancy | ≥ 0.80 |
-| Context Precision | ≥ 0.75 |
+- Each file is hashed (SHA256 of raw bytes). Re-ingesting identical bytes is a no-op reported as `skipped`, even if renamed.
+- Text is split with `RecursiveCharacterTextSplitter` (1000 characters, 200 overlap) page by page. Chunks carry `source`, `doc_hash` and `page` (0-based).
+- Corrupt, password-protected and scanned PDFs land in `failed` with a reason; the rest of the batch continues.
 
 ## Testing
 
+Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both. Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
+
 ```bash
-pytest
-cd frontend && npm run typecheck && npm run build
+npm test                  # backend (pytest + coverage) then frontend (vitest + coverage)
+npm run test:backend      # cd backend && python -m pytest        (branch coverage >= 95%)
+npm run test:frontend     # vitest run --coverage                 (lines/branches/functions/statements >= 95%)
+npm run typecheck         # tsc --noEmit
+npm run build             # next build
 ```
 
-The tests mock LLMs, embeddings and Phoenix, so no API key or network access is needed. They cover dedup, chunking, error handling and hash metadata for ingestion. They also cover grading, routing, `not_found` and `generate` filtering, graph compilation and the 2-iteration cap, plus observability idempotency and environment handling.
+- **Backend:** ingestion (dedup, chunking, errors, hash metadata), graph (grading, routing, `not_found`, `generate` filtering, 2-iteration cap), observability idempotency, and the API (auth, validation, lifespan, upload sanitising).
+- **Frontend:** BFF route handlers (validation, limits, error mapping, no-backend short-circuits), the server-side backend client (timeouts, auth header, error mapping), view mappers, the browser client, and component behaviour (upload, loading, answer-above-debug, chunk colouring).
 
 ## Roadmap
 
@@ -174,9 +153,9 @@ The tests mock LLMs, embeddings and Phoenix, so no API key or network access is 
 | 2 | `feat/pdf-ingestion` | PDF ingestion with dedup | Done |
 | 3 | `feat/crag-graph` | CRAG nodes, routing, assembly | Done |
 | 4 | `feat/observability` | Phoenix observability | Done |
-| 5 | `feat/fastapi-nextjs-ui` | FastAPI backend and Next.js UI | Implemented (pending PR) |
+| 5 | `feat/fastapi-nextjs-ui` | FastAPI backend, Next.js BFF and UI, monorepo layout | Implemented (pending PR) |
 | 6 | `feat/ragas-eval` | Ragas evaluation and golden dataset | Planned |
 
 ## Out of scope
 
-Web-search fallback, OCR for scanned PDFs, multi-turn chat, authentication, cloud deployment, CI evaluation gates, hybrid BM25 search and non-PDF formats. See the [PRD](PRD-agentic-crag-pipeline.md) for the reasoning.
+Web-search fallback, OCR for scanned PDFs, multi-turn chat, user authentication, cloud deployment, CI evaluation gates, hybrid BM25 search and non-PDF formats. See the [PRD](PRD-agentic-crag-pipeline.md).

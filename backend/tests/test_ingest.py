@@ -356,3 +356,73 @@ class TestEnvConfig:
             result = ingest_pdfs([simple_pdf])
         assert simple_pdf.name in result.ingested, f"Expected ingested, got: {result}"
         assert os.path.exists(custom_dir), "Custom CHROMA_PERSIST_DIR was not created"
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: helper edge cases
+# ---------------------------------------------------------------------------
+
+class TestHelperEdgeCases:
+    def test_is_already_ingested_false_when_chroma_raises(self):
+        import ingest
+
+        store = MagicMock()
+        store.get.side_effect = RuntimeError("empty collection")
+        assert ingest._is_already_ingested(store, "abc") is False
+
+    def test_is_already_ingested_true_when_hash_found(self):
+        import ingest
+
+        store = MagicMock()
+        store.get.return_value = {"ids": ["1"]}
+        assert ingest._is_already_ingested(store, "abc") is True
+
+    def test_chunk_pdf_skips_blank_pages(self, tmp_path):
+        import ingest
+
+        pages = [MagicMock(), MagicMock()]
+        pages[0].extract_text.return_value = "   "
+        pages[1].extract_text.return_value = "real text"
+        reader = MagicMock(pages=pages)
+        with patch.object(ingest, "PdfReader", return_value=reader):
+            docs = ingest._chunk_pdf(tmp_path / "x.pdf", "hash")
+
+        assert [d.metadata["page"] for d in docs] == [1]
+
+    def test_get_vectorstore_uses_configured_collection(self):
+        import ingest
+
+        with patch.object(ingest, "OpenAIEmbeddings") as emb, patch.object(ingest, "Chroma") as chroma:
+            store = ingest._get_vectorstore()
+
+        emb.assert_called_once_with(model="text-embedding-3-small")
+        assert chroma.call_args.kwargs["collection_name"] == "crag_corpus"
+        assert store is chroma.return_value
+
+    def test_zero_chunks_after_splitting_is_reported_as_failed(self, tmp_path):
+        import ingest
+
+        pdf = tmp_path / "a.pdf"
+        pdf.write_bytes(b"bytes")
+        store = MagicMock()
+        store.get.return_value = {"ids": []}
+        with patch.object(ingest, "_get_vectorstore", return_value=store), \
+             patch.object(ingest, "_load_pdf_text", return_value="text"), \
+             patch.object(ingest, "_chunk_pdf", return_value=[]):
+            result = ingest.ingest_pdfs([pdf])
+
+        assert result.failed == ["a.pdf: produced zero chunks after splitting"]
+        store.add_documents.assert_not_called()
+
+    def test_exception_without_message_reports_type_name(self, tmp_path):
+        import ingest
+
+        pdf = tmp_path / "a.pdf"
+        pdf.write_bytes(b"bytes")
+        store = MagicMock()
+        store.get.return_value = {"ids": []}
+        with patch.object(ingest, "_get_vectorstore", return_value=store), \
+             patch.object(ingest, "_load_pdf_text", side_effect=KeyError()):
+            result = ingest.ingest_pdfs([pdf])
+
+        assert result.failed == ["a.pdf: KeyError"]

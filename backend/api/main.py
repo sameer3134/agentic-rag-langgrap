@@ -1,5 +1,8 @@
 """FastAPI backend for the agentic CRAG pipeline.
 
+This service is internal: only the Next.js BFF calls it. If BACKEND_API_KEY is
+set, every /api request must carry a matching X-API-Key header.
+
 Endpoints:
     GET  /api/health   liveness + Phoenix URL
     POST /api/ingest   multipart PDF upload -> IngestResult
@@ -9,14 +12,14 @@ Run:  uvicorn app:app --reload --port 8000
 """
 from __future__ import annotations
 
+import hmac
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from graph.graph import build_graph
@@ -26,11 +29,6 @@ load_dotenv()
 
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "data/uploads"))
 PHOENIX_PORT = int(os.getenv("PHOENIX_PORT", "6006"))
-FRONTEND_ORIGINS = [
-    o.strip()
-    for o in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
-    if o.strip()
-]
 
 _graph: Any = None
 
@@ -53,12 +51,17 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Agentic CRAG Pipeline", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=FRONTEND_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    """Reject requests lacking the BFF shared secret. No-op if none is configured."""
+    expected = os.getenv("BACKEND_API_KEY")
+    if expected and not hmac.compare_digest(x_api_key or "", expected):
+        raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+app = FastAPI(
+    title="Agentic CRAG Pipeline",
+    lifespan=lifespan,
+    dependencies=[Depends(require_api_key)],
 )
 
 

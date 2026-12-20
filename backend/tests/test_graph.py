@@ -394,3 +394,63 @@ class TestBuildGraph:
 
         assert result["iteration_count"] <= 2
         assert "Best relevance score:" in result["final_answer"]
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: retriever factory, reformulation fallback, generate guard
+# ---------------------------------------------------------------------------
+
+class TestGetRetriever:
+    def test_builds_chroma_store_for_crag_corpus(self):
+        import graph.nodes as nodes
+
+        with patch.object(nodes, "OpenAIEmbeddings") as emb, patch.object(nodes, "Chroma") as chroma:
+            store = nodes._get_retriever()
+
+        emb.assert_called_once_with(model="text-embedding-3-small")
+        kwargs = chroma.call_args.kwargs
+        assert kwargs["collection_name"] == "crag_corpus"
+        assert kwargs["persist_directory"] == nodes.CHROMA_PERSIST_DIR
+        assert store is chroma.return_value
+
+
+class TestReformulateQueryNode:
+    def test_uses_reason_of_best_scoring_failed_grade_and_increments(self):
+        from graph.nodes import reformulate_query
+
+        llm = MagicMock()
+        llm.invoke.return_value = MagicMock(content="  better query  ")
+        state = _make_state(
+            grade_results=[_make_grade(0.2, "worst"), _make_grade(0.6, "closest")],
+            iteration_count=1,
+        )
+        with patch("graph.nodes.ChatOpenAI", return_value=llm):
+            out = reformulate_query(state)
+
+        assert out == {"reformulated_query": "better query", "iteration_count": 2}
+        assert "closest" in llm.invoke.call_args.args[0]
+        assert "worst" not in llm.invoke.call_args.args[0]
+
+    def test_empty_grade_results_does_not_raise(self):
+        from graph.nodes import reformulate_query
+
+        llm = MagicMock()
+        llm.invoke.return_value = MagicMock(content="q2")
+        with patch("graph.nodes.ChatOpenAI", return_value=llm):
+            out = reformulate_query(_make_state(grade_results=[]))
+
+        assert out["reformulated_query"] == "q2"
+        assert out["iteration_count"] == 1
+
+
+class TestGenerateGuard:
+    def test_no_passing_docs_returns_fallback_without_calling_llm(self):
+        state = _make_state(
+            retrieved_docs=[_make_doc("a")],
+            grade_results=[_make_grade(0.1)],
+        )
+        with patch("graph.nodes.ChatOpenAI") as llm_cls:
+            out = generate(state)
+
+        llm_cls.assert_not_called()
+        assert out == {"final_answer": "Unable to generate answer: no relevant context."}

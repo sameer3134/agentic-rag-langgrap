@@ -103,3 +103,83 @@ def test_ingest_rejects_non_pdf_and_strips_paths(client, monkeypatch):
     assert body["failed"] == ["notes.txt: not a PDF"]
     assert body["ingested"] == ["evil.pdf"]
     assert captured["paths"][0].parent == api_main.UPLOAD_DIR
+
+
+# ---------------------------------------------------------------------------
+# Coverage additions: auth, lifespan, graph cache, edge cases
+# ---------------------------------------------------------------------------
+
+import sys
+from unittest.mock import MagicMock
+
+
+def test_api_key_not_required_when_unset(client, monkeypatch):
+    monkeypatch.delenv("BACKEND_API_KEY", raising=False)
+    assert client.get("/api/health").status_code == 200
+
+
+def test_api_key_required_when_configured(client, monkeypatch):
+    monkeypatch.setenv("BACKEND_API_KEY", "s3cret")
+    assert client.get("/api/health").status_code == 401
+    assert client.get("/api/health", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/api/health", headers={"X-API-Key": "s3cret"}).status_code == 200
+
+
+def test_api_key_protects_query_and_ingest(client, monkeypatch):
+    monkeypatch.setenv("BACKEND_API_KEY", "s3cret")
+    assert client.post("/api/query", json={"query": "q"}).status_code == 401
+    files = [("files", ("a.pdf", b"%PDF-x", "application/pdf"))]
+    assert client.post("/api/ingest", files=files).status_code == 401
+
+
+def test_get_graph_builds_once_and_caches(monkeypatch):
+    monkeypatch.setattr(api_main, "_graph", None)
+    builder = MagicMock(return_value="compiled")
+    monkeypatch.setattr(api_main, "build_graph", builder)
+
+    assert api_main.get_graph() == "compiled"
+    assert api_main.get_graph() == "compiled"
+    builder.assert_called_once()
+
+
+def test_lifespan_sets_up_observability_and_graph(monkeypatch):
+    fake_obs = MagicMock()
+    monkeypatch.setitem(sys.modules, "observability", fake_obs)
+    monkeypatch.setattr(api_main, "_graph", "ready")
+
+    with TestClient(api_main.app) as c:
+        assert c.get("/api/health").status_code == 200
+
+    fake_obs.setup_observability.assert_called_once_with()
+
+
+def test_ingest_with_no_valid_files_skips_ingestion(client, monkeypatch):
+    monkeypatch.setattr(api_main, "ingest_pdfs", MagicMock(side_effect=AssertionError("not called")))
+    files = [("files", ("a.txt", b"x", "text/plain"))]
+    body = client.post("/api/ingest", files=files).json()
+
+    assert body == {"ingested": [], "skipped": [], "failed": ["a.txt: not a PDF"]}
+
+
+def test_query_tolerates_missing_grade_and_null_answer(client, monkeypatch):
+    graph = FakeGraph({
+        "retrieved_docs": [Document(page_content="x", metadata={})],
+        "grade_results": [],
+        "final_answer": None,
+    })
+    monkeypatch.setattr(api_main, "_graph", graph)
+
+    body = client.post("/api/query", json={"query": "q"}).json()
+
+    assert body["final_answer"] == ""
+    assert body["iteration_count"] == 0
+    assert body["documents"] == [{
+        "source": "unknown", "page": None, "content": "x",
+        "score": None, "relevant": False, "reason": "",
+    }]
+
+
+def test_asgi_entry_point_exposes_the_fastapi_app():
+    import app as entry
+
+    assert entry.app is api_main.app

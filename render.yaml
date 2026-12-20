@@ -34,7 +34,7 @@ services:
       - key: OPENAI_API_KEY
         sync: false # enter in the Render dashboard
       - key: BACKEND_API_KEY
-        generateValue: true # 32+ chars; copy it to the frontend service
+        generateValue: true # 32+ chars; the frontend reads it via fromService
 
   - type: web
     name: crag-frontend
@@ -49,5 +49,8 @@ services:
         value: production
       - key: BACKEND_URL
         sync: false # https://crag-backend.onrender.com (the backend's public URL)
-      - key: BACKEND_API_KEY
-        sync: false # same value as the backend's generated key
+      - key: BACKEND_API_KEY # copied from the backend's generated key
+        fromService:
+          type: web
+          name: crag-backend
+          envVarKey: BACKEND_API_KEY

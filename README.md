@@ -183,7 +183,7 @@ Operational notes:
 
 ### Free deploy on Render
 
-`render.yaml` is a Blueprint that deploys the frontend and backend on Render's free plan: New → Blueprint → select this repo, then enter `OPENAI_API_KEY` (backend), the backend's public URL as `BACKEND_URL` (frontend) and copy the generated `BACKEND_API_KEY` to the frontend. Free-tier limits: **no persistent disk** (Chroma data and uploads are lost on restart, redeploy and idle spin-down), ~50 s cold starts, 512 MB RAM, and no Phoenix (tracing is off). Use a paid plan with a disk at `/app/state` for anything durable. Vercel and Netlify cannot host the backend (no persistent disk) and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
+`render.yaml` is a Blueprint that deploys the frontend and backend on Render's free plan: New → Blueprint → select this repo, then enter `OPENAI_API_KEY` and the three Phoenix Cloud values (`PHOENIX_COLLECTOR_ENDPOINT`, `PHOENIX_API_KEY`, `PHOENIX_PUBLIC_URL`, from a free space at app.phoenix.arize.com) on the backend, the backend's public URL as `BACKEND_URL` (frontend) and copy the generated `BACKEND_API_KEY` to the frontend. Free-tier limits: **no persistent disk** (Chroma data and uploads are lost on restart, redeploy and idle spin-down), ~50 s cold starts and 512 MB RAM. Tracing uses Phoenix Cloud (free tier), so traces survive restarts; if you skip the Phoenix values, set `ENABLE_OBSERVABILITY=false`. Use a paid plan with a disk at `/app/state` for anything durable. Vercel and Netlify cannot host the backend (no persistent disk) and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
 
 ## Testing
 

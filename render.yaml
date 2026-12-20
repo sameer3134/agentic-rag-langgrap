@@ -4,10 +4,11 @@
 #   * No persistent disk: Chroma data and uploads are lost on every restart,
 #     redeploy and idle spin-down. Users must re-upload their PDFs.
 #   * Instances spin down after ~15 min idle; the first request takes ~50 s.
-#   * Phoenix is not deployed (it needs a disk), so tracing is switched off.
+#   * Tracing goes to Phoenix Cloud (free hosted Phoenix, app.phoenix.arize.com)
+#     because self-hosted Phoenix needs a disk. Traces survive restarts there.
 #   * 512 MB RAM per service.
 # For durable data, move the backend to a paid plan and attach a disk at
-# /app/state, and deploy Phoenix as a third service.
+# /app/state.
 services:
   - type: web
     name: crag-backend
@@ -21,8 +22,15 @@ services:
         value: "8000"
       - key: APP_ENV
         value: production
-      - key: ENABLE_OBSERVABILITY
-        value: "false"
+      # Phoenix Cloud: create a free space at https://app.phoenix.arize.com, then
+      # Settings -> API keys. The endpoint looks like
+      # https://app.phoenix.arize.com/s/<space>/v1/traces
+      - key: PHOENIX_COLLECTOR_ENDPOINT
+        sync: false
+      - key: PHOENIX_API_KEY
+        sync: false
+      - key: PHOENIX_PUBLIC_URL # the space URL; target of the UI's "Phoenix traces" link
+        sync: false
       - key: OPENAI_API_KEY
         sync: false # enter in the Render dashboard
       - key: BACKEND_API_KEY

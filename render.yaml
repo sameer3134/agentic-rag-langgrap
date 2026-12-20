@@ -8,7 +8,11 @@
 #     traces are lost on restart/idle spin-down, and 512 MB may be tight. Its UI
 #     is PUBLIC with auth disabled and traces contain questions and document
 #     excerpts: treat this as a demo setup. Phoenix Cloud was retired.
-#   * 512 MB RAM per service.
+#   * 512 MB RAM per service. crag-backend runs on LLM_PROVIDER=groq (free,
+#     no OpenAI account) via Dockerfile.groq, which adds a CPU PyTorch build
+#     for local embeddings (~1 GB image, real memory at runtime) — if it OOMs
+#     on the free plan, upgrade the instance or switch back to OPENAI_API_KEY
+#     and ./Dockerfile. See README "Free LLM provider".
 # For durable data, move the backend to a paid plan and attach a disk at
 # /app/state.
 services:
@@ -34,7 +38,7 @@ services:
     runtime: docker
     plan: free
     dockerContext: ./backend
-    dockerfilePath: ./backend/Dockerfile
+    dockerfilePath: ./backend/Dockerfile.groq
     healthCheckPath: /healthz
     envVars:
       - key: PORT
@@ -48,7 +52,12 @@ services:
         sync: false
       - key: PHOENIX_PUBLIC_URL
         sync: false
-      - key: OPENAI_API_KEY
+      # Free provider: a Groq key (console.groq.com), not an OpenAI one. To
+      # switch back to OpenAI, set dockerfilePath to ./backend/Dockerfile above,
+      # remove these two and add OPENAI_API_KEY instead.
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
         sync: false # enter in the Render dashboard
       - key: BACKEND_API_KEY
         generateValue: true # 32+ chars; the frontend reads it via fromService

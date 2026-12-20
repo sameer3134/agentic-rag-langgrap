@@ -1,4 +1,6 @@
-"""Streamlit entry point — stub.
+"""ASGI entry point.
 
-Full implementation in feat/streamlit-ui (PR #5).
+Run the backend:
+    uvicorn app:app --reload --port 8000
 """
+from api.main import app  # noqa: F401

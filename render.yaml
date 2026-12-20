@@ -8,11 +8,12 @@
 #     traces are lost on restart/idle spin-down, and 512 MB may be tight. Its UI
 #     is PUBLIC with auth disabled and traces contain questions and document
 #     excerpts: treat this as a demo setup. Phoenix Cloud was retired.
-#   * 512 MB RAM per service. crag-backend runs chat on LLM_PROVIDER=groq
-#     (free) via Dockerfile.groq, but embeddings stay on EMBEDDING_PROVIDER=
-#     openai (needs OPENAI_API_KEY too): EMBEDDING_PROVIDER=local was tried
-#     here first and OOM'd this 512 MB instance under a real ingest request.
-#     See README "Free LLM provider".
+#   * 512 MB RAM per service. crag-backend needs no OpenAI account at all:
+#     chat runs on LLM_PROVIDER=groq, embeddings on EMBEDDING_PROVIDER=gemini
+#     (both free, both lightweight remote API calls) via Dockerfile.groq.
+#     EMBEDDING_PROVIDER=local was tried here first and OOM'd this 512 MB
+#     instance under a real ingest request — don't switch to it without
+#     checking memory. See README "Free LLM provider".
 # For durable data, move the backend to a paid plan and attach a disk at
 # /app/state.
 services:
@@ -52,15 +53,16 @@ services:
         sync: false
       - key: PHOENIX_PUBLIC_URL
         sync: false
-      # Free chat provider (console.groq.com). Embeddings stay on OpenAI
-      # (EMBEDDING_PROVIDER defaults to "openai"), so OPENAI_API_KEY is still
-      # needed — don't add EMBEDDING_PROVIDER=local here, see the note above.
+      # Free providers, no OpenAI account needed. Don't set EMBEDDING_PROVIDER
+      # to "local" here — see the memory note above.
       - key: LLM_PROVIDER
         value: groq
       - key: GROQ_API_KEY
-        sync: false # enter in the Render dashboard
-      - key: OPENAI_API_KEY
-        sync: false # enter in the Render dashboard (used for embeddings only)
+        sync: false # enter in the Render dashboard (console.groq.com)
+      - key: EMBEDDING_PROVIDER
+        value: gemini
+      - key: GOOGLE_API_KEY
+        sync: false # enter in the Render dashboard (aistudio.google.com/apikey)
       - key: BACKEND_API_KEY
         generateValue: true # 32+ chars; the frontend reads it via fromService
 

@@ -1,0 +1,8 @@
+# Free embeddings provider (EMBEDDING_PROVIDER=gemini; see README "Free LLM
+# provider"). Lightweight — a remote API call like OpenAI's, no local model,
+# no torch, unlike EMBEDDING_PROVIDER=local.
+#
+#   pip install -r requirements-gemini.txt
+#
+# Checked against this repo's langchain==0.3.* pin in a clean venv: no conflicts.
+langchain-google-genai

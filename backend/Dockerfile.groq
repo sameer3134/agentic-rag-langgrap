@@ -1,12 +1,14 @@
 # syntax=docker/dockerfile:1
 #
-# Same as Dockerfile, but also installs requirements-groq.txt (lightweight:
-# just the Groq SDK) so the image can run with LLM_PROVIDER=groq. Embeddings
-# stay on OpenAI (EMBEDDING_PROVIDER=openai, the default) — needs
-# OPENAI_API_KEY too. See README "Free LLM provider".
+# Same as Dockerfile, but also installs the lightweight free-provider deps —
+# requirements-groq.txt (LLM_PROVIDER=groq, just the Groq SDK) and
+# requirements-gemini.txt (EMBEDDING_PROVIDER=gemini, a remote API call like
+# OpenAI's) — so the image can run with no OpenAI account and no OpenAI
+# credit at all. See README "Free LLM provider".
 #
 # Do NOT add requirements-local-embeddings.txt here without checking memory:
-# on Render's free 512 MB plan it OOM'd the instance under a real ingest.
+# on Render's free 512 MB plan EMBEDDING_PROVIDER=local OOM'd the instance
+# under a real ingest request.
 FROM python:3.11-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -16,8 +18,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt requirements-groq.txt ./
-RUN pip install -r requirements.txt -r requirements-groq.txt
+COPY requirements.txt requirements-groq.txt requirements-gemini.txt ./
+RUN pip install -r requirements.txt -r requirements-groq.txt -r requirements-gemini.txt
 
 COPY . .
 

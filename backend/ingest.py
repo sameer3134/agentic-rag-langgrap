@@ -88,8 +88,12 @@ def ingest_pdfs(file_paths: list[Path], collection_name: str) -> IngestResult:
             result.ingested.append(file_path.name)
 
         except Exception as exc:
-            reason = str(exc) if str(exc) else type(exc).__name__
+            detail = str(exc) or type(exc).__name__
+            # Only our own ValueError reasons are safe to show; upstream errors
+            # (OpenAI, Chroma, pypdf) can echo keys or internals, so the caller
+            # sees the exception type only. The full text goes to the log.
+            reason = detail if isinstance(exc, ValueError) else type(exc).__name__
             result.failed.append(f"{file_path.name}: {reason}")
-            print(f"[ingest] SKIP {file_path.name}: {reason}", file=sys.stderr)
+            print(f"[ingest] SKIP {file_path.name}: {detail}", file=sys.stderr)
 
     return result

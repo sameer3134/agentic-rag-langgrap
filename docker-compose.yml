@@ -10,6 +10,9 @@ services:
     image: arizephoenix/phoenix:latest
     environment:
       PHOENIX_WORKING_DIR: /mnt/data
+      # Phoenix >=9 enables auth by default; the backend exports unauthenticated
+      # over the private compose network and the UI is bound to localhost only.
+      PHOENIX_ENABLE_AUTH: "false"
     volumes:
       - phoenix_data:/mnt/data
     ports:

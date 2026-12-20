@@ -138,6 +138,16 @@ class TestIngestPdfs:
             assert ingest.ingest_pdfs([pdf], "c").failed == ["a.pdf: KeyError"]
 
 
+    def test_upstream_error_text_is_not_exposed_but_is_logged(self, tmp_path, store, capsys):
+        pdf = write_pdf(tmp_path, "a.pdf")
+        boom = RuntimeError("Incorrect API key provided: sk-secret-1234")
+        with patch.object(ingest, "_chunk_pdf", side_effect=boom):
+            result = ingest.ingest_pdfs([pdf], "c")
+        assert result.failed == ["a.pdf: RuntimeError"]
+        assert "sk-secret" not in " ".join(result.failed)
+        assert "sk-secret-1234" in capsys.readouterr().err
+
+
 class TestChunking:
     def test_long_text_is_split_with_overlap_inside_limits(self, tmp_path):
         text = " ".join(f"word{i}" for i in range(1200))  # ~9k chars

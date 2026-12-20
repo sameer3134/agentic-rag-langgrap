@@ -1,11 +1,8 @@
-const API_URL = process.env.API_URL || "http://localhost:8000";
-
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  // Proxy /api/* to FastAPI so the browser stays same-origin (no CORS needed in dev).
-  async rewrites() {
-    return [{ source: "/api/:path*", destination: `${API_URL}/api/:path*` }];
-  },
+  // The browser only ever talks to this app's own /api routes (the BFF).
+  // BACKEND_URL / BACKEND_API_KEY are read server-side in lib/server/backend.ts.
+  reactStrictMode: true,
 };
 
 export default nextConfig;

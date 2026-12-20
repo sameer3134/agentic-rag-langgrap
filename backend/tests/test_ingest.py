@@ -199,10 +199,10 @@ class TestHelpers:
         assert chroma.call_args.kwargs["persist_directory"] == str(tmp_path / "db")
         assert result is chroma.return_value
 
-    def test_get_vectorstore_uses_local_embeddings_when_llm_provider_is_groq(self, monkeypatch):
+    def test_get_vectorstore_uses_local_embeddings_when_embedding_provider_is_local(self, monkeypatch):
         # langchain-huggingface is optional (requirements-groq.txt, not installed
         # here), so inject a fake module instead of patching the real import path.
-        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
         hf_embeddings = MagicMock()
         fake_module = types.ModuleType("langchain_huggingface")
         fake_module.HuggingFaceEmbeddings = hf_embeddings
@@ -212,3 +212,11 @@ class TestHelpers:
 
         hf_embeddings.assert_called_once_with(model_name=LOCAL_EMBEDDING_MODEL)
         assert chroma.call_args.kwargs["embedding_function"] is hf_embeddings.return_value
+
+    def test_get_vectorstore_stays_on_openai_embeddings_when_llm_provider_is_groq(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "groq")  # embeddings unaffected: EMBEDDING_PROVIDER defaults to "openai"
+        with patch.object(ingest, "OpenAIEmbeddings") as emb, patch.object(ingest, "Chroma") as chroma:
+            ingest._get_vectorstore("crag_alice")
+
+        emb.assert_called_once_with(model=EMBEDDING_MODEL)
+        assert chroma.call_args.kwargs["embedding_function"] is emb.return_value

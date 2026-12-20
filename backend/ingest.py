@@ -62,7 +62,7 @@ def _get_vectorstore(collection_name: str) -> Chroma:
     settings = get_settings()
     # Must match graph/nodes.py's _vs(): a query embedded with a different
     # model/provider than its stored chunks is meaningless.
-    if settings.llm_provider == "groq":
+    if settings.embedding_provider == "local":
         from langchain_huggingface import HuggingFaceEmbeddings
         embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
     else:

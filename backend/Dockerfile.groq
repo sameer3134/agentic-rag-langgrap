@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 #
-# Same as Dockerfile, but also installs requirements-groq.txt so the image can
-# run with LLM_PROVIDER=groq (no OpenAI account needed). This pulls in a CPU
-# build of PyTorch (~1 GB) and uses real memory at runtime for the local
-# embedding model — don't use this on a small instance without checking it
-# fits. See README "Free LLM provider".
+# Same as Dockerfile, but also installs requirements-groq.txt (lightweight:
+# just the Groq SDK) so the image can run with LLM_PROVIDER=groq. Embeddings
+# stay on OpenAI (EMBEDDING_PROVIDER=openai, the default) — needs
+# OPENAI_API_KEY too. See README "Free LLM provider".
+#
+# Do NOT add requirements-local-embeddings.txt here without checking memory:
+# on Render's free 512 MB plan it OOM'd the instance under a real ingest.
 FROM python:3.11-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -14,7 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt requirements-groq.txt .
+COPY requirements.txt requirements-groq.txt ./
 RUN pip install -r requirements.txt -r requirements-groq.txt
 
 COPY . .

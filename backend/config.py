@@ -31,15 +31,25 @@ EMBEDDING_MODEL = "text-embedding-3-small"
 GRADER_MODEL = "gpt-4o-mini"
 GENERATOR_MODEL = "gpt-4o"
 
-# LLM_PROVIDER lets a deploy run on Groq's free tier instead of OpenAI (see
-# README "Free LLM provider"). "openai" (default) is the PRD's spec above.
-# "groq" swaps the chat models for Groq's hosted equivalents and swaps
-# embeddings for a local sentence-transformers model, since Groq has no
-# embeddings API — no OpenAI key needed in that mode.
+# LLM_PROVIDER lets a deploy run on Groq's free tier instead of OpenAI for
+# chat (grading, reformulation, generation) — see README "Free LLM provider".
+# "openai" (default) is the PRD's spec above.
 LLM_PROVIDERS = ("openai", "groq")
 GROQ_GRADER_MODEL = "openai/gpt-oss-20b"
 GROQ_GENERATOR_MODEL = "openai/gpt-oss-120b"
 GROQ_MODEL_MAP = {GRADER_MODEL: GROQ_GRADER_MODEL, GENERATOR_MODEL: GROQ_GENERATOR_MODEL}
+
+# EMBEDDING_PROVIDER is independent of LLM_PROVIDER: Groq has no embeddings
+# API, so "local" (a sentence-transformers model, no API key) is the only way
+# to embed without OpenAI, but it pulls in a CPU PyTorch build and uses real
+# memory — on a small instance (e.g. Render's free 512 MB plan) it can run the
+# process out of memory under load (confirmed: it did, on Render, under an
+# actual ingest request). "openai" (default, regardless of LLM_PROVIDER) keeps
+# embeddings on OpenAI even when chat runs on Groq (needs OPENAI_API_KEY) —
+# the lighter, safer choice; "local" is opt-in. Don't switch this on a
+# workspace that already has ingested documents — its stored vectors won't
+# match a differently-embedded query.
+EMBEDDING_PROVIDERS = ("openai", "local")
 LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 GRADE_THRESHOLD = 0.7  # a chunk passes iff score >= this
@@ -76,6 +86,7 @@ class ConfigError(RuntimeError):
 class Settings:
     environment: str
     llm_provider: str
+    embedding_provider: str
     openai_api_key: str | None
     groq_api_key: str | None
     backend_api_key: str | None
@@ -125,6 +136,10 @@ def get_settings() -> Settings:
     if llm_provider not in LLM_PROVIDERS:
         errors.append(f"LLM_PROVIDER must be one of {LLM_PROVIDERS}, got {llm_provider!r}")
 
+    embedding_provider = (_env("EMBEDDING_PROVIDER") or "openai").lower()
+    if embedding_provider not in EMBEDDING_PROVIDERS:
+        errors.append(f"EMBEDDING_PROVIDER must be one of {EMBEDDING_PROVIDERS}, got {embedding_provider!r}")
+
     port = 6006
     raw_port = _env("PHOENIX_PORT")
     if raw_port is not None:
@@ -145,6 +160,7 @@ def get_settings() -> Settings:
     return Settings(
         environment=environment,
         llm_provider=llm_provider,
+        embedding_provider=embedding_provider,
         openai_api_key=_env("OPENAI_API_KEY"),
         groq_api_key=_env("GROQ_API_KEY"),
         backend_api_key=_env("BACKEND_API_KEY"),
@@ -168,6 +184,8 @@ def validate_for_runtime(settings: Settings) -> None:
             errors.append("GROQ_API_KEY is required in production when LLM_PROVIDER=groq")
     elif not settings.openai_api_key:
         errors.append("OPENAI_API_KEY is required in production")
+    if settings.embedding_provider == "openai" and not settings.openai_api_key:
+        errors.append("OPENAI_API_KEY is required in production when EMBEDDING_PROVIDER=openai")
     if not settings.backend_api_key:
         errors.append("BACKEND_API_KEY is required in production")
     elif len(settings.backend_api_key) < MIN_API_KEY_LENGTH:

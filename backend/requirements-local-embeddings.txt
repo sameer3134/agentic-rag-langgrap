@@ -1,0 +1,17 @@
+# Optional local embeddings (EMBEDDING_PROVIDER=local; see README "Free LLM
+# provider"). Lets embeddings run with no API key at all, but at a real cost:
+#
+#   - Pulls in sentence-transformers and a CPU build of PyTorch (~1 GB
+#     download).
+#   - Uses real memory at runtime, on top of the rest of the stack.
+#     CONFIRMED on Render's free 512 MB plan: an ingest request with this
+#     enabled ran the instance out of memory and crashed it. Do not add this
+#     to a small instance (Render free tier included) without checking it
+#     fits — if in doubt, keep EMBEDDING_PROVIDER=openai instead.
+#
+#   pip install -r requirements.txt -r requirements-local-embeddings.txt
+#
+# Pinned to versions checked against this repo's langchain==0.3.* pin in a
+# clean venv (a newer langchain-huggingface pulls an incompatible langchain-core).
+langchain-huggingface<0.2
+sentence-transformers

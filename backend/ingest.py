@@ -16,7 +16,7 @@ from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
-from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, get_settings
+from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL, get_settings
 
 
 @dataclass
@@ -59,10 +59,18 @@ def _chunk_pdf(file_path: Path, sha256_hex: str) -> list[Document]:
 
 
 def _get_vectorstore(collection_name: str) -> Chroma:
+    settings = get_settings()
+    # Must match graph/nodes.py's _vs(): a query embedded with a different
+    # model/provider than its stored chunks is meaningless.
+    if settings.llm_provider == "groq":
+        from langchain_huggingface import HuggingFaceEmbeddings
+        embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
+    else:
+        embedding_function = OpenAIEmbeddings(model=EMBEDDING_MODEL)
     return Chroma(
         collection_name=collection_name,
-        embedding_function=OpenAIEmbeddings(model=EMBEDDING_MODEL),
-        persist_directory=get_settings().chroma_persist_dir,
+        embedding_function=embedding_function,
+        persist_directory=settings.chroma_persist_dir,
     )
 
 

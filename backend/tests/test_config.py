@@ -9,8 +9,9 @@ import config
 from config import ConfigError, get_settings, validate_for_runtime
 
 ENV_NAMES = (
-    "APP_ENV", "OPENAI_API_KEY", "BACKEND_API_KEY", "CHROMA_PERSIST_DIR", "UPLOAD_DIR",
-    "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY", "LOG_LEVEL",
+    "APP_ENV", "LLM_PROVIDER", "OPENAI_API_KEY", "GROQ_API_KEY", "BACKEND_API_KEY", "CHROMA_PERSIST_DIR",
+    "UPLOAD_DIR", "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY",
+    "LOG_LEVEL",
 )
 
 
@@ -30,7 +31,8 @@ def test_defaults():
     assert s.phoenix_collector_endpoint == "http://localhost:6006/v1/traces"
     assert s.enable_observability is True
     assert s.log_level == "INFO"
-    assert s.openai_api_key is None and s.backend_api_key is None
+    assert s.llm_provider == "openai"
+    assert s.openai_api_key is None and s.groq_api_key is None and s.backend_api_key is None
 
 
 def test_reads_environment(monkeypatch):
@@ -42,10 +44,14 @@ def test_reads_environment(monkeypatch):
     monkeypatch.setenv("LOG_LEVEL", "debug")
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "off")
     monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006/v1/traces")
+    monkeypatch.setenv("LLM_PROVIDER", "GROQ")
+    monkeypatch.setenv("GROQ_API_KEY", " gsk-x ")
     s = get_settings()
     assert s.phoenix_collector_endpoint == "http://phoenix:6006/v1/traces"
     assert s.is_production
     assert s.openai_api_key == "sk-x"
+    assert s.llm_provider == "groq"
+    assert s.groq_api_key == "gsk-x"
     assert s.chroma_persist_dir == "/data/chroma"
     assert s.upload_dir == Path("/data/up")
     assert s.phoenix_port == 7000 and s.phoenix_public_url == "http://localhost:7000"
@@ -84,6 +90,17 @@ def test_non_numeric_port_rejected(monkeypatch):
         get_settings()
 
 
+def test_invalid_llm_provider_rejected(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    with pytest.raises(ConfigError, match="LLM_PROVIDER"):
+        get_settings()
+
+
+def test_llm_provider_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "Groq")
+    assert get_settings().llm_provider == "groq"
+
+
 def test_development_does_not_require_secrets():
     validate_for_runtime(get_settings())  # no raise
 
@@ -111,6 +128,24 @@ def test_production_accepts_valid_config(monkeypatch):
     validate_for_runtime(get_settings())
 
 
+def test_production_with_groq_provider_requires_groq_key_not_openai(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    with pytest.raises(ConfigError) as exc:
+        validate_for_runtime(get_settings())
+    assert "GROQ_API_KEY is required" in str(exc.value)
+    assert "OPENAI_API_KEY" not in str(exc.value)
+
+
+def test_production_with_groq_provider_and_key_passes_without_openai_key(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    validate_for_runtime(get_settings())  # no raise, no OPENAI_API_KEY needed
+
+
 def test_static_constants_match_the_spec():
     """Guards the PRD-defined behaviour against accidental edits."""
     assert config.GRADE_THRESHOLD == 0.7
@@ -119,5 +154,10 @@ def test_static_constants_match_the_spec():
     assert (config.CHUNK_SIZE, config.CHUNK_OVERLAP) == (1000, 200)
     assert config.GRADER_MODEL == "gpt-4o-mini" and config.GENERATOR_MODEL == "gpt-4o"
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
+    assert config.LLM_PROVIDERS == ("openai", "groq")
+    assert config.GROQ_MODEL_MAP == {
+        "gpt-4o-mini": "llama-3.1-8b-instant",
+        "gpt-4o": "llama-3.3-70b-versatile",
+    }
     assert config.COLLECTION_PREFIX == "crag_"
     assert config.MAX_USER_NAME_LENGTH == 64

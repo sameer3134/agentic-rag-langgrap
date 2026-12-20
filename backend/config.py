@@ -31,6 +31,17 @@ EMBEDDING_MODEL = "text-embedding-3-small"
 GRADER_MODEL = "gpt-4o-mini"
 GENERATOR_MODEL = "gpt-4o"
 
+# LLM_PROVIDER lets a deploy run on Groq's free tier instead of OpenAI (see
+# README "Free LLM provider"). "openai" (default) is the PRD's spec above.
+# "groq" swaps the chat models for Groq's hosted equivalents and swaps
+# embeddings for a local sentence-transformers model, since Groq has no
+# embeddings API — no OpenAI key needed in that mode.
+LLM_PROVIDERS = ("openai", "groq")
+GROQ_GRADER_MODEL = "llama-3.1-8b-instant"
+GROQ_GENERATOR_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODEL_MAP = {GRADER_MODEL: GROQ_GRADER_MODEL, GENERATOR_MODEL: GROQ_GENERATOR_MODEL}
+LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+
 GRADE_THRESHOLD = 0.7  # a chunk passes iff score >= this
 MAX_ITERATIONS = 2  # reformulation attempts before `not_found`
 RETRIEVAL_TOP_K = 5
@@ -64,7 +75,9 @@ class ConfigError(RuntimeError):
 @dataclass(frozen=True)
 class Settings:
     environment: str
+    llm_provider: str
     openai_api_key: str | None
+    groq_api_key: str | None
     backend_api_key: str | None
     chroma_persist_dir: str
     upload_dir: Path
@@ -108,6 +121,10 @@ def get_settings() -> Settings:
     if environment not in ENVIRONMENTS:
         errors.append(f"APP_ENV must be one of {ENVIRONMENTS}, got {environment!r}")
 
+    llm_provider = (_env("LLM_PROVIDER") or "openai").lower()
+    if llm_provider not in LLM_PROVIDERS:
+        errors.append(f"LLM_PROVIDER must be one of {LLM_PROVIDERS}, got {llm_provider!r}")
+
     port = 6006
     raw_port = _env("PHOENIX_PORT")
     if raw_port is not None:
@@ -127,7 +144,9 @@ def get_settings() -> Settings:
 
     return Settings(
         environment=environment,
+        llm_provider=llm_provider,
         openai_api_key=_env("OPENAI_API_KEY"),
+        groq_api_key=_env("GROQ_API_KEY"),
         backend_api_key=_env("BACKEND_API_KEY"),
         chroma_persist_dir=_env("CHROMA_PERSIST_DIR") or "./chroma_db",
         upload_dir=Path(_env("UPLOAD_DIR") or "data/uploads"),
@@ -144,7 +163,10 @@ def validate_for_runtime(settings: Settings) -> None:
     if not settings.is_production:
         return
     errors: list[str] = []
-    if not settings.openai_api_key:
+    if settings.llm_provider == "groq":
+        if not settings.groq_api_key:
+            errors.append("GROQ_API_KEY is required in production when LLM_PROVIDER=groq")
+    elif not settings.openai_api_key:
         errors.append("OPENAI_API_KEY is required in production")
     if not settings.backend_api_key:
         errors.append("BACKEND_API_KEY is required in production")

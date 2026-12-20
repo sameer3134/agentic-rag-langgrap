@@ -1,0 +1,12 @@
+# Optional free provider (LLM_PROVIDER=groq; see README "Free LLM provider").
+# Not installed by default: langchain-huggingface pulls in sentence-transformers
+# and a CPU build of torch, a large install (~1 GB download, real runtime
+# memory) that most deploys don't need.
+#
+#   pip install -r requirements-groq.txt
+#
+# Pinned to versions checked against this repo's langchain==0.3.* pin in a
+# clean venv (newer langchain-huggingface pulls an incompatible langchain-core).
+langchain-groq>=0.2,<0.3
+langchain-huggingface<0.2
+sentence-transformers

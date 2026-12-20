@@ -1,3 +1,4 @@
 # On-demand evaluation (python eval.py). Not needed to run the service.
-ragas>=0.1
+# eval.py targets the Ragas 0.2 API; 0.1 and 0.3+ are incompatible.
+ragas==0.2.*
 datasets

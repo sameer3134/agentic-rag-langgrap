@@ -9,9 +9,9 @@ import config
 from config import ConfigError, get_settings, validate_for_runtime
 
 ENV_NAMES = (
-    "APP_ENV", "LLM_PROVIDER", "EMBEDDING_PROVIDER", "OPENAI_API_KEY", "GROQ_API_KEY", "BACKEND_API_KEY",
-    "CHROMA_PERSIST_DIR", "UPLOAD_DIR", "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT",
-    "ENABLE_OBSERVABILITY", "LOG_LEVEL",
+    "APP_ENV", "LLM_PROVIDER", "EMBEDDING_PROVIDER", "OPENAI_API_KEY", "GROQ_API_KEY", "GOOGLE_API_KEY",
+    "BACKEND_API_KEY", "CHROMA_PERSIST_DIR", "UPLOAD_DIR", "PHOENIX_PORT", "PHOENIX_PUBLIC_URL",
+    "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY", "LOG_LEVEL",
 )
 
 
@@ -33,7 +33,8 @@ def test_defaults():
     assert s.log_level == "INFO"
     assert s.llm_provider == "openai"
     assert s.embedding_provider == "openai"
-    assert s.openai_api_key is None and s.groq_api_key is None and s.backend_api_key is None
+    assert s.openai_api_key is None and s.groq_api_key is None and s.google_api_key is None
+    assert s.backend_api_key is None
 
 
 def test_reads_environment(monkeypatch):
@@ -185,6 +186,27 @@ def test_production_groq_chat_with_openai_embeddings_passes(monkeypatch):
     validate_for_runtime(get_settings())  # no raise
 
 
+def test_production_gemini_embeddings_requires_google_key(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    with pytest.raises(ConfigError, match="GOOGLE_API_KEY is required in production when EMBEDDING_PROVIDER=gemini"):
+        validate_for_runtime(get_settings())
+
+
+def test_production_groq_chat_with_gemini_embeddings_passes_with_no_openai_key(monkeypatch):
+    """The fully OpenAI-free deploy: Groq chat, Gemini embeddings, no OPENAI_API_KEY at all."""
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIza-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    validate_for_runtime(get_settings())  # no raise, no OPENAI_API_KEY needed
+
+
 def test_static_constants_match_the_spec():
     """Guards the PRD-defined behaviour against accidental edits."""
     assert config.GRADE_THRESHOLD == 0.7
@@ -194,7 +216,8 @@ def test_static_constants_match_the_spec():
     assert config.GRADER_MODEL == "gpt-4o-mini" and config.GENERATOR_MODEL == "gpt-4o"
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
     assert config.LLM_PROVIDERS == ("openai", "groq")
-    assert config.EMBEDDING_PROVIDERS == ("openai", "local")
+    assert config.EMBEDDING_PROVIDERS == ("openai", "local", "gemini")
+    assert config.GEMINI_EMBEDDING_MODEL == "models/text-embedding-004"
     assert config.GROQ_MODEL_MAP == {
         "gpt-4o-mini": "openai/gpt-oss-20b",
         "gpt-4o": "openai/gpt-oss-120b",

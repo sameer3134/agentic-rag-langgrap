@@ -39,18 +39,24 @@ GROQ_GRADER_MODEL = "openai/gpt-oss-20b"
 GROQ_GENERATOR_MODEL = "openai/gpt-oss-120b"
 GROQ_MODEL_MAP = {GRADER_MODEL: GROQ_GRADER_MODEL, GENERATOR_MODEL: GROQ_GENERATOR_MODEL}
 
-# EMBEDDING_PROVIDER is independent of LLM_PROVIDER: Groq has no embeddings
-# API, so "local" (a sentence-transformers model, no API key) is the only way
-# to embed without OpenAI, but it pulls in a CPU PyTorch build and uses real
-# memory — on a small instance (e.g. Render's free 512 MB plan) it can run the
-# process out of memory under load (confirmed: it did, on Render, under an
-# actual ingest request). "openai" (default, regardless of LLM_PROVIDER) keeps
-# embeddings on OpenAI even when chat runs on Groq (needs OPENAI_API_KEY) —
-# the lighter, safer choice; "local" is opt-in. Don't switch this on a
-# workspace that already has ingested documents — its stored vectors won't
-# match a differently-embedded query.
-EMBEDDING_PROVIDERS = ("openai", "local")
+# EMBEDDING_PROVIDER is independent of LLM_PROVIDER. "openai" (default,
+# regardless of LLM_PROVIDER) needs OPENAI_API_KEY — the lighter, safer
+# choice when you have *any* OpenAI credit. Two free alternatives, for when
+# you don't:
+#   "local"  — a sentence-transformers model, no API key, but it pulls in a
+#              CPU PyTorch build and uses real memory — on a small instance
+#              (e.g. Render's free 512 MB plan) it can run the process out of
+#              memory under load (confirmed: it did, on Render, under an
+#              actual ingest request).
+#   "gemini" — Google's hosted embeddings API (a free tier exists), needs
+#              GOOGLE_API_KEY (console: aistudio.google.com/apikey). A remote
+#              call like OpenAI's, so it's as lightweight as "openai" — no
+#              torch, no local memory use.
+# Don't switch this on a workspace that already has ingested documents — its
+# stored vectors won't match a differently-embedded query.
+EMBEDDING_PROVIDERS = ("openai", "local", "gemini")
 LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+GEMINI_EMBEDDING_MODEL = "models/text-embedding-004"
 
 GRADE_THRESHOLD = 0.7  # a chunk passes iff score >= this
 MAX_ITERATIONS = 2  # reformulation attempts before `not_found`
@@ -89,6 +95,7 @@ class Settings:
     embedding_provider: str
     openai_api_key: str | None
     groq_api_key: str | None
+    google_api_key: str | None
     backend_api_key: str | None
     chroma_persist_dir: str
     upload_dir: Path
@@ -163,6 +170,7 @@ def get_settings() -> Settings:
         embedding_provider=embedding_provider,
         openai_api_key=_env("OPENAI_API_KEY"),
         groq_api_key=_env("GROQ_API_KEY"),
+        google_api_key=_env("GOOGLE_API_KEY"),
         backend_api_key=_env("BACKEND_API_KEY"),
         chroma_persist_dir=_env("CHROMA_PERSIST_DIR") or "./chroma_db",
         upload_dir=Path(_env("UPLOAD_DIR") or "data/uploads"),
@@ -186,6 +194,8 @@ def validate_for_runtime(settings: Settings) -> None:
         errors.append("OPENAI_API_KEY is required in production")
     if settings.embedding_provider == "openai" and not settings.openai_api_key:
         errors.append("OPENAI_API_KEY is required in production when EMBEDDING_PROVIDER=openai")
+    if settings.embedding_provider == "gemini" and not settings.google_api_key:
+        errors.append("GOOGLE_API_KEY is required in production when EMBEDDING_PROVIDER=gemini")
     if not settings.backend_api_key:
         errors.append("BACKEND_API_KEY is required in production")
     elif len(settings.backend_api_key) < MIN_API_KEY_LENGTH:

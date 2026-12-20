@@ -16,7 +16,14 @@ from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
-from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL, get_settings
+from config import (
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    EMBEDDING_MODEL,
+    GEMINI_EMBEDDING_MODEL,
+    LOCAL_EMBEDDING_MODEL,
+    get_settings,
+)
 
 
 @dataclass
@@ -65,6 +72,9 @@ def _get_vectorstore(collection_name: str) -> Chroma:
     if settings.embedding_provider == "local":
         from langchain_huggingface import HuggingFaceEmbeddings
         embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
+    elif settings.embedding_provider == "gemini":
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        embedding_function = GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL)
     else:
         embedding_function = OpenAIEmbeddings(model=EMBEDDING_MODEL)
     return Chroma(

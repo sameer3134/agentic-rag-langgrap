@@ -52,11 +52,12 @@ Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generat
 `LLM_PROVIDER` and `EMBEDDING_PROVIDER` default to `openai` (the table above) and need `OPENAI_API_KEY`. They're independent settings:
 
 - **`LLM_PROVIDER=groq`** runs chat (grading, reformulation, generation) on [Groq](https://console.groq.com)'s free tier instead: `openai/gpt-oss-20b` in place of `gpt-4o-mini`, `openai/gpt-oss-120b` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of (or alongside) `OPENAI_API_KEY`. (Groq's free-tier model lineup changes over time — if either model stops working, check `GET https://api.groq.com/openai/v1/models` with your key and update `GROQ_GRADER_MODEL`/`GROQ_GENERATOR_MODEL` in `backend/config.py`.)
-- **`EMBEDDING_PROVIDER=local`** runs embeddings locally via `sentence-transformers/all-MiniLM-L6-v2` instead of OpenAI — no key or network call needed after the model is first downloaded, but it pulls in a CPU build of PyTorch (~1 GB) and uses real memory at runtime. **Confirmed on Render's free 512 MB plan: an ingest request with `EMBEDDING_PROVIDER=local` ran the instance out of memory and crashed it.** Don't use this on a small instance. `EMBEDDING_PROVIDER` stays `openai` by default even when `LLM_PROVIDER=groq` — set it to `local` only if you've checked it fits.
-- Setting only `LLM_PROVIDER=groq` (embeddings left on `openai`) is the practical "no OpenAI *paid* account" option: it needs an `OPENAI_API_KEY`, but embeddings are inexpensive enough that OpenAI's free trial credit usually covers real use.
-- Install the extra dependency for chat-only Groq, or both for local embeddings too: `pip install -r backend/requirements-groq.txt`.
+- **`EMBEDDING_PROVIDER=gemini`** runs embeddings on [Google's Gemini API](https://aistudio.google.com/apikey) (`models/text-embedding-004`) instead of OpenAI — a remote call, so as lightweight as `openai` (no local model, no torch). Needs `GOOGLE_API_KEY`. Combined with `LLM_PROVIDER=groq`, this needs **no OpenAI account at all**. (Same caveat as Groq's models: check `GET https://generativelanguage.googleapis.com/v1beta/models?key=YOUR_KEY` and update `GEMINI_EMBEDDING_MODEL` in `backend/config.py` if it stops working.)
+- **`EMBEDDING_PROVIDER=local`** runs embeddings locally via `sentence-transformers/all-MiniLM-L6-v2` instead — no key or network call needed after the model is first downloaded, but it pulls in a CPU build of PyTorch (~1 GB) and uses real memory at runtime. **Confirmed on Render's free 512 MB plan: an ingest request with `EMBEDDING_PROVIDER=local` ran the instance out of memory and crashed it.** Prefer `gemini` unless you've checked `local` actually fits your instance.
+- `EMBEDDING_PROVIDER` stays `openai` by default even when `LLM_PROVIDER=groq` — the two are independent, pick each explicitly.
+- Install the extra dependency for whichever you use: `pip install -r backend/requirements-groq.txt` and/or `backend/requirements-gemini.txt` (both lightweight). `backend/requirements-local-embeddings.txt` is the heavy one — see its header before using it.
 - A Chroma collection's vectors are tied to the embedding model that created them. **Don't switch `EMBEDDING_PROVIDER` on a workspace that already has ingested documents** — re-ingest them, or similarity search returns nonsense.
-- Answer quality with Groq's models is lower than `gpt-4o`/`gpt-4o-mini`: this is for getting the pipeline running at low or zero cost, not a drop-in replacement.
+- Answer and embedding quality with free providers is lower than OpenAI's: this is for getting the pipeline running at low or zero cost, not a drop-in replacement.
 
 ### Workspaces (per-user isolation)
 
@@ -112,7 +113,7 @@ cp backend/.env.example backend/.env       # set OPENAI_API_KEY
 cp frontend/.env.example frontend/.env.local   # NODE_ENV, BACKEND_URL, BACKEND_API_KEY
 ```
 
-No OpenAI account? Run chat on [Groq's free tier](#free-llm-provider) instead: `pip install -r backend/requirements-groq.txt` on top of the above, then set `LLM_PROVIDER=groq` and `GROQ_API_KEY` in `backend/.env`. Embeddings still default to OpenAI (`OPENAI_API_KEY`) unless you also set `EMBEDDING_PROVIDER=local` — read the memory-use warning in that section first.
+No OpenAI account? Run on [free providers](#free-llm-provider) instead: `pip install -r backend/requirements-groq.txt -r backend/requirements-gemini.txt` on top of the above, then set `LLM_PROVIDER=groq` + `GROQ_API_KEY` and `EMBEDDING_PROVIDER=gemini` + `GOOGLE_API_KEY` in `backend/.env`. No `OPENAI_API_KEY` needed at all.
 
 ### Configuration
 
@@ -125,9 +126,10 @@ Configuration is deliberately split in two:
 |---|---|---|---|
 | backend | `APP_ENV` | `development` | `production` enforces secrets and disables `/docs` |
 | backend | `LLM_PROVIDER` | `openai` | `openai` or `groq` (chat only) — see [Free LLM provider](#free-llm-provider) |
-| backend | `EMBEDDING_PROVIDER` | `openai` | `openai` or `local` (sentence-transformers). Independent of `LLM_PROVIDER` |
+| backend | `EMBEDDING_PROVIDER` | `openai` | `openai`, `gemini`, or `local` (sentence-transformers). Independent of `LLM_PROVIDER` |
 | backend | `OPENAI_API_KEY` | none | Grader, generator (if `LLM_PROVIDER=openai`); embeddings (if `EMBEDDING_PROVIDER=openai`, the default) |
 | backend | `GROQ_API_KEY` | none | Grader, generator. Required in production when `LLM_PROVIDER=groq` |
+| backend | `GOOGLE_API_KEY` | none | Embeddings. Required in production when `EMBEDDING_PROVIDER=gemini` |
 | backend | `BACKEND_API_KEY` | empty | Shared secret; every `/api` call needs a matching `X-API-Key`. Required, 16+ chars, in production |
 | backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence |
 | backend | `UPLOAD_DIR` | `data/uploads` | Uploaded PDFs |

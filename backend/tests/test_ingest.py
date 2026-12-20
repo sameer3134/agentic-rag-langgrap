@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import ingest
-from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL
+from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, GEMINI_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL
 
 
 def _build_pdf(text: str) -> bytes:
@@ -220,3 +220,17 @@ class TestHelpers:
 
         emb.assert_called_once_with(model=EMBEDDING_MODEL)
         assert chroma.call_args.kwargs["embedding_function"] is emb.return_value
+
+    def test_get_vectorstore_uses_gemini_embeddings_when_embedding_provider_is_gemini(self, monkeypatch):
+        # langchain-google-genai is optional (requirements-gemini.txt, not
+        # installed here), so inject a fake module rather than patch the real path.
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+        gemini_embeddings = MagicMock()
+        fake_module = types.ModuleType("langchain_google_genai")
+        fake_module.GoogleGenerativeAIEmbeddings = gemini_embeddings
+        monkeypatch.setitem(sys.modules, "langchain_google_genai", fake_module)
+        with patch.object(ingest, "Chroma") as chroma:
+            ingest._get_vectorstore("crag_alice")
+
+        gemini_embeddings.assert_called_once_with(model=GEMINI_EMBEDDING_MODEL)
+        assert chroma.call_args.kwargs["embedding_function"] is gemini_embeddings.return_value

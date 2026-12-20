@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from config import (
     EMBEDDING_MODEL,
+    GEMINI_EMBEDDING_MODEL,
     GENERATOR_MODEL,
     GRADE_THRESHOLD,
     GRADER_MODEL,
@@ -75,9 +76,13 @@ def make_nodes(collection_name: str) -> dict[str, Any]:
 
             # Must match ingest.py's _get_vectorstore(): a query embedded with
             # a different model/provider than its stored chunks is meaningless.
-            if get_settings().embedding_provider == "local":
+            provider = get_settings().embedding_provider
+            if provider == "local":
                 from langchain_huggingface import HuggingFaceEmbeddings
                 embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
+            elif provider == "gemini":
+                from langchain_google_genai import GoogleGenerativeAIEmbeddings
+                embedding_function = GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL)
             else:
                 from langchain_openai import OpenAIEmbeddings
                 embedding_function = OpenAIEmbeddings(model=EMBEDDING_MODEL)

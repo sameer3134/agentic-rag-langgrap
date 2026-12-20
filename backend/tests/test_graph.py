@@ -315,6 +315,24 @@ class TestGroqProvider:
         openai_embeddings.assert_called_once_with(model=config.EMBEDDING_MODEL)
         assert chroma_cls.call_args.kwargs["embedding_function"] is openai_embeddings.return_value
 
+    def test_vectorstore_uses_gemini_embeddings_when_embedding_provider_is_gemini(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+        store = MagicMock(name="store")
+        chroma_cls = MagicMock(return_value=store)
+        gemini_embeddings = MagicMock()
+        monkeypatch.setattr("langchain_chroma.Chroma", chroma_cls)
+        monkeypatch.setitem(
+            sys.modules,
+            "langchain_google_genai",
+            _fake_module("langchain_google_genai", GoogleGenerativeAIEmbeddings=gemini_embeddings),
+        )
+
+        nodes = make_nodes("crag_t")
+        nodes["retrieve"](make_state())
+
+        gemini_embeddings.assert_called_once_with(model=config.GEMINI_EMBEDDING_MODEL)
+        assert chroma_cls.call_args.kwargs["embedding_function"] is gemini_embeddings.return_value
+
 
 # --------------------------------------------------------------------------- #
 # graph assembly (end to end through the real state machine, fake LLMs)

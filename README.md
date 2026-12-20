@@ -178,11 +178,16 @@ Operational notes:
 - Chroma is a local persistent store, so run **one backend container** (or move to a hosted vector DB before scaling out). Compiled graphs are cached per workspace in a bounded LRU.
 - The `arizephoenix/phoenix:latest` image tag is unpinned; pin a version for reproducible deploys.
 - Terminate TLS in front of the frontend (the HSTS header assumes HTTPS).
-- The Docker images have not been built in CI yet; see "Known limitations".
+- The images were built and run locally and browser-tested (see `QA-REPORT.md`) but are not built in CI yet.
+- `PHOENIX_ENABLE_AUTH=false` is set in compose (current Phoenix images enable auth by default and reject the backend's unauthenticated trace export). Keep the Phoenix UI off the public internet while auth is off.
+
+### Free deploy on Render
+
+`render.yaml` is a Blueprint that deploys the frontend and backend on Render's free plan: New → Blueprint → select this repo, then enter `OPENAI_API_KEY` (backend), the backend's public URL as `BACKEND_URL` (frontend) and copy the generated `BACKEND_API_KEY` to the frontend. Free-tier limits: **no persistent disk** (Chroma data and uploads are lost on restart, redeploy and idle spin-down), ~50 s cold starts, 512 MB RAM, and no Phoenix (tracing is off). Use a paid plan with a disk at `/app/state` for anything durable. Vercel and Netlify cannot host the backend (no persistent disk) and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
 
 ## Testing
 
-Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 116 tests, frontend 102). `backend/eval.py` is excluded from the backend gate (see below). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
+Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 117 tests, frontend 102). `backend/eval.py` is excluded from the backend gate (see below). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
 
 ```bash
 npm test                  # backend (pytest + coverage) then frontend (vitest + coverage)
@@ -197,7 +202,6 @@ npm run build             # next build
 
 ## Known limitations
 
-- **Docker images are unverified.** The Dockerfiles and compose file were validated (`docker compose config`, and the standalone output layout was checked), but the daemon was unavailable, so the images have not been built or run, and the Phoenix image has not been started.
 - Identity is a name, not a login (see Workspaces).
 - `eval.py` is excluded from the coverage gate and its Ragas calls have not been run: it targets the Ragas 0.2 API (`SingleTurnSample`) while `requirements-eval.txt` is unpinned and the environment tested here had 0.1.
 - Grading calls run sequentially (5 LLM calls per attempt). Parallelising them needs context-propagating batching to keep Phoenix spans attached, so it was left out.

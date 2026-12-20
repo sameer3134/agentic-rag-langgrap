@@ -23,7 +23,8 @@ frontend/   Next.js (App Router, TypeScript): the UI and the BFF (app/api/*/rout
 | Ingestion, graph, observability | `backend/ingest.py`, `backend/graph/`, `backend/observability.py` | Implemented |
 | FastAPI HTTP layer | `backend/api/main.py`, `backend/app.py` | Implemented (PR #5) |
 | Next.js UI + BFF | `frontend/` | Implemented (PR #5) |
-| Ragas eval | `backend/eval.py` | **Stub** (PR #6, `feat/ragas-eval`) |
+| Ragas eval | `backend/eval.py` | Present (from master) but unverified end to end; excluded from the coverage gate |
+| User workspaces | `backend/workspace.py`, `frontend/lib/user.ts`, `components/UserGate.tsx` | Implemented |
 
 Work is split into one PR per branch. The order and dependencies are in `agentic-crag-pipeline.csv`. Per-PR specs are in `issues/2026/06/agentic-crag-pipeline/`. Stay in scope of the PR you are on, and don't implement a stub that belongs to a later PR.
 
@@ -51,20 +52,21 @@ Config: copy `backend/.env.example` to `backend/.env` (required: `OPENAI_API_KEY
 
 Don't change these without updating the PRD and tests:
 
-- **Threshold:** a chunk passes iff `score >= 0.7` (`GRADE_THRESHOLD` in `graph/nodes.py`). `relevant` is computed in Python from the score. Never trust the LLM's own `relevant` flag.
+- **Threshold:** a chunk passes iff `score >= 0.7` (`GRADE_THRESHOLD` in `backend/config.py`). `relevant` is computed in Python from the score. Never trust the LLM's own `relevant` flag.
 - **Loop cap:** `MAX_ITERATIONS = 2`. `reformulate_query` is the only place `iteration_count` is incremented.
 - **Routing:** `route_after_grading` is pure (no I/O, no LLM). Keep it that way so it stays unit-testable.
 - **State:** `CRAGState` and `GradeResult` are `TypedDict`s. Nodes return **partial dicts** and never mutate the input state. `query` is never overwritten. Reformulations go in `reformulated_query`.
 - **Active query:** nodes use `state.get("reformulated_query") or state["query"]`.
 - **Models:** `gpt-4o-mini` for grading and reformulation, `gpt-4o` for generation, `text-embedding-3-small` for embeddings.
 - **`generate`** pairs `retrieved_docs` with `grade_results` by index (`zip`). Keep the two lists aligned.
-- **`not_found`** refusal format is fixed: `I couldn't find relevant information in the knowledge base. (Best relevance score: {score:.2f} — reason: '{reason}')`. Tests assert this string.
+- **`not_found`** refusal format is fixed: `I couldn't find relevant information in your documents. (Best relevance score: {score:.2f} — reason: '{reason}')` (just the first sentence when nothing was graded). Tests assert this string.
 - **No web-search fallback.** The corpus is closed.
-- **Chroma collection** is `crag_corpus`. It is defined separately in `backend/ingest.py` and `backend/graph/nodes.py`, so change both together.
+- **Per-user isolation:** every user has their own Chroma collection `crag_{slug}` (`backend/workspace.py` is the only place that builds the name). `ingest_pdfs(paths, collection_name)`, `build_graph(collection_name)` and `make_nodes(collection_name)` all take it explicitly; never fall back to a shared collection. Isolation is by namespace, not authentication, and the docs must keep saying so.
+- **Lazy resources:** `make_nodes` creates Chroma and LLM clients on first use, so compiling a graph touches no external service. Keep it that way.
 - **Dedup** is by SHA256 of raw file bytes, stored as `doc_hash` metadata. It is not filename-based.
 - **Chunking:** `RecursiveCharacterTextSplitter`, 1000 / 200, in **characters** (the PRD says tokens, but the code uses characters). Chunk metadata is `source`, `doc_hash` and `page` (0-based).
 - **Ingestion** never raises on a bad file. It records `"<name>: <reason>"` in `IngestResult.failed` and continues with the batch.
-- **Observability:** `setup_observability()` must stay idempotent and be called once at app startup. Instrumentation is automatic via `LangChainInstrumentor`, so don't add manual span wrapping unless the PRD asks for it. Phoenix uses `notebook_environment="streamlit"` (a leftover from the Streamlit design; a test asserts it, so change both together if you revisit it). `api/main.py` calls `setup_observability()` in the FastAPI lifespan.
+- **Observability:** exports over OTLP to a standalone Phoenix server (`PHOENIX_COLLECTOR_ENDPOINT`). `setup_observability()` must stay idempotent and best-effort (a missing Phoenix logs a warning, never breaks a request), and be called once at startup. Instrumentation is automatic via `LangChainInstrumentor`, so don't add manual span wrapping unless the PRD asks for it.
 
 ## Configuration rules
 
@@ -82,7 +84,7 @@ Don't change these without updating the PRD and tests:
 - `/api/query` pairs `retrieved_docs` with `grade_results` by index. Each query is stateless.
 - Uploads are streamed to a temp file, capped at `MAX_UPLOAD_BYTES`, must start with `%PDF-`, use sanitised basenames (both `/` and `\\` stripped), and are moved into place atomically. Per-file rejections go in `failed`; the batch continues.
 - Unhandled graph errors return `500` with a reference id only; the exception goes to the log (`logger.exception`).
-- Run a single uvicorn worker (Phoenix is in-process).
+- Compiled graphs are cached per collection in a bounded LRU (`MAX_GRAPH_CACHE`). Each `/api/query` and `/api/ingest` takes a `user` (JSON field / form field), not a header, so non-ASCII names need no header encoding.
 
 ## Frontend: Next.js as a BFF
 
@@ -99,20 +101,21 @@ Don't change these without updating the PRD and tests:
 
 - Only the latest `reformulated_query` is kept in state, so the debug panel shows original → latest, not every intermediate reformulation.
 
+- The Ragas calls in `eval.py` target the 0.2 API (`SingleTurnSample`) and were never run here; treat the script as unverified.
 - The PRD asks for `GradeResult.score` and `reason` as **Phoenix span attributes**. Only auto-instrumentation is in place, so this is not done explicitly yet.
 - `.gitignore` already covers `backend/chroma_db/`, `backend/phoenix_traces/`, `backend/data/golden_dataset.json`, `.env*` and uploads. Never commit these.
 - Frontend vitest runs with `coverage.all: false` because Windows reports files under two drive-letter casings and produces phantom 0% rows. Every source file is imported by a test; keep it that way.
 
 ## Pinned dependencies
 
-Versions are pinned to minor series in `backend/requirements.txt` (`langgraph==0.2.*`, `chromadb==0.5.*`, `arize-phoenix==4.*`, `ragas==0.1.*`, and others). LangGraph 0.1 → 0.2 changed the compile and conditional-edge APIs. Don't bump pins without checking them. `build_graph()` has an `Any` return type because the compiled graph class isn't public in 0.2.x.
+Versions are pinned to minor series in `backend/requirements.txt` (`langgraph==0.2.*`, `langchain==0.3.*`, and others; `chromadb` is `>=0.4,<0.6`). Tracing deps are `arize-phoenix-otel` and `openinference-instrumentation-langchain`; Ragas lives in `requirements-eval.txt`. LangGraph 0.1 → 0.2 changed the compile and conditional-edge APIs. Don't bump pins without checking them. `build_graph()` has an `Any` return type because the compiled graph class isn't public in 0.2.x.
 
 ## Testing conventions
 
 - Test observable behavior (inputs and outputs), not prompts or internals.
 - Mock LLMs, `OpenAIEmbeddings`, Phoenix and HTTP. Tests must run offline with no API key.
 - **Coverage gate: 95% on both services**, enforced by the test commands (`--cov-fail-under=95` with branch coverage in `backend/pyproject.toml`; thresholds in `frontend/vitest.config.mts`). Both are at 100% today. Don't lower the gates or add `pragma: no cover` / ignore comments to pass them; write the test.
-- Backend tests: `backend/tests/` (`test_ingest.py`, `test_graph.py`, `test_observability.py`, `test_api.py`). Frontend tests: `frontend/tests/` (`routes`, `backend-client`, `views`, `client`, `components`). Route-handler and server-client tests use `// @vitest-environment node`; component tests use jsdom. Add `eval.py` tests with PR #6: the pass/fail table, plus a guard that the thresholds equal Faithfulness 0.85, Context Recall 0.80, Answer Relevancy 0.80 and Context Precision 0.75.
+- Backend tests: `backend/tests/` (`test_ingest.py`, `test_graph.py`, `test_observability.py`, `test_api.py`, `test_config.py`, `test_workspace.py`, `test_eval.py`, `test_eval_workspace.py`). Frontend tests: `frontend/tests/` (`routes`, `backend-client`, `views`, `client`, `components`, `env`, `logger`, `user`, `platform`). Route-handler and server-client tests use `// @vitest-environment node`; component tests use jsdom. Add `eval.py` tests with PR #6: the pass/fail table, plus a guard that the thresholds equal Faithfulness 0.85, Context Recall 0.80, Answer Relevancy 0.80 and Context Precision 0.75.
 - Add or update tests with every behavior change. Run `pytest` before committing.
 
 ## Code style

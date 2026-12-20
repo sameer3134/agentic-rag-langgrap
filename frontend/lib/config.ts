@@ -8,6 +8,7 @@
 
 export const LIMITS = {
   maxQueryLength: 2_000,
+  maxUserNameLength: 64,
   maxFiles: 20,
   maxFileBytes: 25 * 1024 * 1024,
   /** Whole-request cap, checked from Content-Length before the body is buffered. */
@@ -36,6 +37,9 @@ export const BACKEND_ROUTES = {
   ingest: "/api/ingest",
   query: "/api/query",
 } as const;
+
+/** Browser storage key for the current workspace name. */
+export const USER_STORAGE_KEY = "crag.user";
 
 export const REQUEST_ID_HEADER = "X-Request-ID";
 export const API_KEY_HEADER = "X-API-Key";

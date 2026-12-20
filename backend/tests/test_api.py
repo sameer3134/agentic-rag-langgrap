@@ -14,6 +14,7 @@ import api.main as api_main
 from config import MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES
 
 PDF = b"%PDF-1.4 minimal"
+USER = "Alice B"  # -> collection crag_alice_b
 
 
 class FakeGraph:
@@ -42,6 +43,17 @@ def pdf_file(name="a.pdf", data=PDF):
     return ("files", (name, data, "application/pdf"))
 
 
+def ingest(client, files, user=USER, **kw):
+    return client.post("/api/ingest", files=files, data={"user": user} if user is not None else {}, **kw)
+
+
+def ask(client, query="q", user=USER, **kw):
+    body = {"query": query}
+    if user is not None:
+        body["user"] = user
+    return client.post("/api/query", json=body, **kw)
+
+
 # ------------------------------- health ---------------------------------- #
 def test_healthz_is_public_even_when_key_configured(client, monkeypatch):
     monkeypatch.setenv("BACKEND_API_KEY", "k" * 16)
@@ -68,8 +80,8 @@ def test_api_key_required_when_configured(client, monkeypatch):
 
 def test_api_key_protects_query_and_ingest(client, monkeypatch):
     monkeypatch.setenv("BACKEND_API_KEY", "s3cret")
-    assert client.post("/api/query", json={"query": "q"}).status_code == 401
-    assert client.post("/api/ingest", files=[pdf_file()]).status_code == 401
+    assert ask(client).status_code == 401
+    assert ingest(client, [pdf_file()]).status_code == 401
 
 
 def test_docs_are_disabled_in_production(monkeypatch):
@@ -100,7 +112,22 @@ def test_request_id_is_minted_when_missing_or_invalid(client):
 
 
 # -------------------------------- query ---------------------------------- #
-def test_query_returns_answer_and_graded_documents(client, monkeypatch):
+@pytest.fixture
+def graphs(monkeypatch):
+    """Replace graph construction; records which collection each graph was built for."""
+    built = {}
+
+    def factory(collection):
+        built.setdefault(collection, FakeGraph(built.get("_state", {})))
+        return built[collection]
+
+    monkeypatch.setattr(api_main, "build_graph", factory)
+    api_main._graphs.clear()
+    yield built
+    api_main._graphs.clear()
+
+
+def test_query_returns_answer_and_graded_documents(client, graphs):
     docs = [
         Document(page_content="good", metadata={"source": "a.pdf", "page": 2}),
         Document(page_content="bad", metadata={"source": "b.pdf", "page": 0}),
@@ -109,16 +136,17 @@ def test_query_returns_answer_and_graded_documents(client, monkeypatch):
         {"doc_id": "a_0", "score": 0.9, "relevant": True, "reason": "on topic"},
         {"doc_id": "b_1", "score": 0.1, "relevant": False, "reason": "off topic"},
     ]
-    graph = FakeGraph({
+    graphs["_state"] = {
         "retrieved_docs": docs, "grade_results": grades, "final_answer": "42",
         "reformulated_query": "better q", "iteration_count": 1,
-    })
-    monkeypatch.setattr(api_main, "_graph", graph)
+    }
 
-    body = client.post("/api/query", json={"query": "  what? "}).json()
+    body = ask(client, "  what? ").json()
+    graph = graphs["crag_alice_b"]
 
     assert graph.seen["query"] == "what?"
     assert graph.seen["iteration_count"] == 0
+    assert graph.seen["user_id"] == "Alice B"
     assert body["final_answer"] == "42"
     assert body["reformulated_query"] == "better q"
     assert body["iteration_count"] == 1
@@ -127,20 +155,37 @@ def test_query_returns_answer_and_graded_documents(client, monkeypatch):
     ]
 
 
-def test_query_blank_or_oversized_rejected(client):
-    assert client.post("/api/query", json={"query": "   "}).status_code == 422
-    assert client.post("/api/query", json={"query": ""}).status_code == 422
-    assert client.post("/api/query", json={"query": "x" * 2001}).status_code == 422
+def test_each_user_gets_their_own_graph_and_graphs_are_reused(client, graphs):
+    graphs["_state"] = {"final_answer": "x"}
+    ask(client, user="Alice")
+    ask(client, user="alice!")  # same slug -> same workspace
+    ask(client, user="Bob")
+
+    assert sorted(k for k in graphs if k != "_state") == ["crag_alice", "crag_bob"]
 
 
-def test_query_graph_error_hides_internals_and_returns_reference(client, monkeypatch, caplog):
+def test_query_rejects_missing_or_invalid_user(client, graphs):
+    assert ask(client, user=None).status_code == 422
+    assert ask(client, user="").status_code == 422
+    assert ask(client, user="x" * 65).status_code == 422
+    r = ask(client, user="!!!")
+    assert r.status_code == 422 and "letter or digit" in r.json()["detail"]
+
+
+def test_query_blank_or_oversized_rejected(client, graphs):
+    assert ask(client, "   ").status_code == 422
+    assert ask(client, "").status_code == 422
+    assert ask(client, "x" * 2001).status_code == 422
+
+
+def test_query_graph_error_hides_internals_and_returns_reference(client, graphs, caplog):
     class Boom:
         def invoke(self, _):
             raise RuntimeError("sk-secret-internal-detail")
 
-    monkeypatch.setattr(api_main, "_graph", Boom())
+    graphs["crag_alice_b"] = Boom()
     with caplog.at_level("ERROR", logger="crag.api"):
-        r = client.post("/api/query", json={"query": "q"}, headers={"X-Request-ID": "req-1"})
+        r = ask(client, headers={"X-Request-ID": "req-1"})
 
     assert r.status_code == 500
     assert "sk-secret-internal-detail" not in r.text
@@ -148,13 +193,13 @@ def test_query_graph_error_hides_internals_and_returns_reference(client, monkeyp
     assert "sk-secret-internal-detail" in caplog.text  # full detail is logged server-side
 
 
-def test_query_tolerates_missing_grade_and_null_answer(client, monkeypatch):
-    monkeypatch.setattr(api_main, "_graph", FakeGraph({
+def test_query_tolerates_missing_grade_and_null_answer(client, graphs):
+    graphs["_state"] = {
         "retrieved_docs": [Document(page_content="x", metadata={})],
         "grade_results": [],
         "final_answer": None,
-    }))
-    body = client.post("/api/query", json={"query": "q"}).json()
+    }
+    body = ask(client).json()
 
     assert body["final_answer"] == ""
     assert body["iteration_count"] == 0
@@ -164,26 +209,71 @@ def test_query_tolerates_missing_grade_and_null_answer(client, monkeypatch):
     }]
 
 
+# ------------------------------ graph cache ------------------------------ #
+def test_get_graph_builds_once_per_collection(monkeypatch):
+    api_main._graphs.clear()
+    builder = MagicMock(side_effect=lambda c: f"graph-{c}")
+    monkeypatch.setattr(api_main, "build_graph", builder)
+
+    assert api_main.get_graph("crag_a") == "graph-crag_a"
+    assert api_main.get_graph("crag_a") == "graph-crag_a"
+    assert api_main.get_graph("crag_b") == "graph-crag_b"
+    assert builder.call_count == 2
+    api_main._graphs.clear()
+
+
+def test_graph_cache_is_a_bounded_lru(monkeypatch):
+    api_main._graphs.clear()
+    monkeypatch.setattr(api_main, "MAX_GRAPH_CACHE", 2)
+    monkeypatch.setattr(api_main, "build_graph", lambda c: c)
+
+    api_main.get_graph("a")
+    api_main.get_graph("b")
+    api_main.get_graph("a")  # refresh a: b is now least recently used
+    api_main.get_graph("c")
+
+    assert list(api_main._graphs) == ["a", "c"]
+    api_main._graphs.clear()
+
+
 # -------------------------------- ingest --------------------------------- #
 def fake_ingest(captured=None):
-    def _ingest(paths):
+    def _ingest(paths, collection):
         if captured is not None:
-            captured["paths"] = paths
+            captured["paths"], captured["collection"] = paths, collection
         return SimpleNamespace(ingested=[p.name for p in paths], skipped=[], failed=[])
     return _ingest
 
 
-def test_ingest_saves_files_and_reports_result(client, monkeypatch):
+def test_ingest_saves_into_the_users_directory_and_collection(client, monkeypatch, tmp_path):
     captured = {}
-    monkeypatch.setattr(api_main, "ingest_pdfs", lambda paths: (
-        captured.setdefault("paths", paths),
+    monkeypatch.setattr(api_main, "ingest_pdfs", lambda paths, collection: (
+        captured.update(paths=paths, collection=collection),
         SimpleNamespace(ingested=["a.pdf"], skipped=["b.pdf"], failed=["c.pdf: bad"]),
     )[1])
-    body = client.post("/api/ingest", files=[pdf_file(n) for n in ("a.pdf", "b.pdf", "c.pdf")]).json()
+    body = ingest(client, [pdf_file(n) for n in ("a.pdf", "b.pdf", "c.pdf")]).json()
 
     assert body == {"ingested": ["a.pdf"], "skipped": ["b.pdf"], "failed": ["c.pdf: bad"]}
+    assert captured["collection"] == "crag_alice_b"
+    assert all(p.parent == tmp_path / "uploads" / "crag_alice_b" for p in captured["paths"])
     assert all(p.read_bytes() == PDF for p in captured["paths"])
     assert not list(captured["paths"][0].parent.glob("*.tmp"))  # temp files cleaned up
+
+
+def test_same_filename_from_different_users_does_not_collide(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_main, "ingest_pdfs", fake_ingest())
+    ingest(client, [pdf_file("a.pdf", b"%PDF-1 alice")], user="Alice")
+    ingest(client, [pdf_file("a.pdf", b"%PDF-2 bob")], user="Bob")
+
+    assert (tmp_path / "uploads" / "crag_alice" / "a.pdf").read_bytes() == b"%PDF-1 alice"
+    assert (tmp_path / "uploads" / "crag_bob" / "a.pdf").read_bytes() == b"%PDF-2 bob"
+
+
+def test_ingest_requires_a_valid_user(client, monkeypatch):
+    monkeypatch.setattr(api_main, "ingest_pdfs", MagicMock(side_effect=AssertionError("not called")))
+    assert ingest(client, [pdf_file()], user=None).status_code == 422
+    r = ingest(client, [pdf_file()], user="???")
+    assert r.status_code == 422 and "letter or digit" in r.json()["detail"]
 
 
 def test_ingest_rejects_non_pdf_and_strips_paths(client, monkeypatch, tmp_path):
@@ -194,16 +284,16 @@ def test_ingest_rejects_non_pdf_and_strips_paths(client, monkeypatch, tmp_path):
         pdf_file("../../evil.pdf"),
         pdf_file("..\\..\\win.pdf"),
     ]
-    body = client.post("/api/ingest", files=files).json()
+    body = ingest(client, files).json()
 
     assert body["failed"] == ["notes.txt: not a PDF"]
     assert body["ingested"] == ["evil.pdf", "win.pdf"]
-    assert all(p.parent == tmp_path / "uploads" for p in captured["paths"])
+    assert all(p.parent == tmp_path / "uploads" / "crag_alice_b" for p in captured["paths"])
 
 
 def test_ingest_rejects_files_without_pdf_magic_bytes(client, monkeypatch):
     monkeypatch.setattr(api_main, "ingest_pdfs", fake_ingest())
-    body = client.post("/api/ingest", files=[pdf_file("fake.pdf", b"<html>not a pdf</html>"), pdf_file("empty.pdf", b"")]).json()
+    body = ingest(client, [pdf_file("fake.pdf", b"<html>not a pdf</html>"), pdf_file("empty.pdf", b"")]).json()
 
     assert body["ingested"] == []
     assert body["failed"] == ["fake.pdf: not a valid PDF", "empty.pdf: not a valid PDF"]
@@ -212,40 +302,40 @@ def test_ingest_rejects_files_without_pdf_magic_bytes(client, monkeypatch):
 def test_ingest_rejects_oversized_files_and_cleans_up(client, monkeypatch, tmp_path):
     monkeypatch.setattr(api_main, "MAX_UPLOAD_BYTES", 1024 * 1024)
     monkeypatch.setattr(api_main, "ingest_pdfs", fake_ingest())
-    body = client.post("/api/ingest", files=[pdf_file("big.pdf", b"%PDF-" + b"x" * (1024 * 1024))]).json()
+    body = ingest(client, [pdf_file("big.pdf", b"%PDF-" + b"x" * (1024 * 1024))]).json()
 
     assert body["failed"] == ["big.pdf: larger than 1 MB"]
-    assert list((tmp_path / "uploads").iterdir()) == []
+    assert list((tmp_path / "uploads" / "crag_alice_b").iterdir()) == []
 
 
 def test_ingest_streams_multi_chunk_files(client, monkeypatch, tmp_path):
     monkeypatch.setattr(api_main, "_CHUNK", 8)  # force several read() calls
     monkeypatch.setattr(api_main, "ingest_pdfs", fake_ingest())
     data = b"%PDF-" + b"0123456789" * 10
-    body = client.post("/api/ingest", files=[pdf_file("multi.pdf", data)]).json()
+    body = ingest(client, [pdf_file("multi.pdf", data)]).json()
 
     assert body["ingested"] == ["multi.pdf"]
-    assert (tmp_path / "uploads" / "multi.pdf").read_bytes() == data
+    assert (tmp_path / "uploads" / "crag_alice_b" / "multi.pdf").read_bytes() == data
 
 
 def test_ingest_overwrites_same_name_atomically(client, monkeypatch, tmp_path):
     monkeypatch.setattr(api_main, "ingest_pdfs", fake_ingest())
-    client.post("/api/ingest", files=[pdf_file("a.pdf", b"%PDF-1 first")])
-    client.post("/api/ingest", files=[pdf_file("a.pdf", b"%PDF-2 second")])
+    ingest(client, [pdf_file("a.pdf", b"%PDF-1 first")])
+    ingest(client, [pdf_file("a.pdf", b"%PDF-2 second")])
 
-    assert (tmp_path / "uploads" / "a.pdf").read_bytes() == b"%PDF-2 second"
+    assert (tmp_path / "uploads" / "crag_alice_b" / "a.pdf").read_bytes() == b"%PDF-2 second"
 
 
 def test_ingest_with_no_valid_files_skips_ingestion(client, monkeypatch):
     monkeypatch.setattr(api_main, "ingest_pdfs", MagicMock(side_effect=AssertionError("not called")))
-    body = client.post("/api/ingest", files=[("files", ("a.txt", b"x", "text/plain"))]).json()
+    body = ingest(client, [("files", ("a.txt", b"x", "text/plain"))]).json()
 
     assert body == {"ingested": [], "skipped": [], "failed": ["a.txt: not a PDF"]}
 
 
 def test_ingest_rejects_too_many_files(client, monkeypatch):
     monkeypatch.setattr(api_main, "ingest_pdfs", MagicMock(side_effect=AssertionError("not called")))
-    r = client.post("/api/ingest", files=[pdf_file(f"{i}.pdf") for i in range(MAX_UPLOAD_FILES + 1)])
+    r = ingest(client, [pdf_file(f"{i}.pdf") for i in range(MAX_UPLOAD_FILES + 1)])
     assert r.status_code == 400
 
 
@@ -257,20 +347,9 @@ def test_safe_filename_normalises_names():
 
 
 # ------------------------- lifespan, graph cache ------------------------- #
-def test_get_graph_builds_once_and_caches(monkeypatch):
-    monkeypatch.setattr(api_main, "_graph", None)
-    builder = MagicMock(return_value="compiled")
-    monkeypatch.setattr(api_main, "build_graph", builder)
-
-    assert api_main.get_graph() == "compiled"
-    assert api_main.get_graph() == "compiled"
-    builder.assert_called_once()
-
-
-def test_lifespan_sets_up_observability_and_graph(monkeypatch):
+def test_lifespan_sets_up_observability(monkeypatch):
     fake_obs = MagicMock()
     monkeypatch.setitem(sys.modules, "observability", fake_obs)
-    monkeypatch.setattr(api_main, "_graph", "ready")
 
     with TestClient(api_main.app) as c:
         assert c.get("/healthz").status_code == 200
@@ -281,7 +360,6 @@ def test_lifespan_sets_up_observability_and_graph(monkeypatch):
 def test_lifespan_skips_observability_when_disabled(monkeypatch):
     fake_obs = MagicMock()
     monkeypatch.setitem(sys.modules, "observability", fake_obs)
-    monkeypatch.setattr(api_main, "_graph", "ready")
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "false")
 
     with TestClient(api_main.app):

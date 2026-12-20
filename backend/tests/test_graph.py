@@ -1,485 +1,284 @@
-"""Unit tests for graph/nodes.py and graph/graph.py.
+"""Tests for graph/nodes.py (make_nodes factory), graph/graph.py and graph/state.py.
 
-Run with: pytest tests/test_graph.py -v
-No OPENAI_API_KEY required — LLMs and retriever are mocked.
+No OPENAI_API_KEY needed: Chroma, embeddings and chat models are replaced by fakes.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain_core.documents import Document
 
-from graph.state import CRAGState, GradeResult
-from graph.nodes import (
-    grade_documents,
-    not_found,
-    generate,
-    route_after_grading,
-)
+import config
+import graph.nodes as nodes_mod
+from graph.graph import build_graph
+from graph.nodes import _DocGrade, make_nodes
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _make_state(**overrides) -> CRAGState:
-    """Return a minimal valid CRAGState with sensible defaults."""
-    base: CRAGState = {
+def make_state(**overrides) -> dict:
+    base = {
         "query": "What is CRAG?",
         "reformulated_query": None,
         "retrieved_docs": [],
         "grade_results": [],
         "final_answer": None,
         "iteration_count": 0,
+        "user_id": "alice",
     }
     base.update(overrides)
     return base
 
 
-def _make_doc(content: str = "some content", source: str = "doc.pdf") -> Document:
-    return Document(page_content=content, metadata={"source": source})
+def doc(text="chunk", source="a.pdf", page=0) -> Document:
+    return Document(page_content=text, metadata={"source": source, "page": page})
 
 
-def _make_grade(score: float, reason: str = "test reason", doc_id: str = "doc.pdf_0") -> GradeResult:
-    return GradeResult(doc_id=doc_id, score=score, relevant=score >= 0.7, reason=reason)
+def grade(score, reason="why", doc_id="a.pdf"):
+    return {"doc_id": doc_id, "score": score, "relevant": score >= 0.7, "reason": reason}
 
 
-# ---------------------------------------------------------------------------
-# route_after_grading — pure function, no mocks needed
-# ---------------------------------------------------------------------------
+class FakeLLMs:
+    """Stands in for graph.nodes._chat: records constructions, serves canned replies."""
 
-class TestRouteAfterGrading:
-    def test_returns_generate_when_any_doc_passes(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.8), _make_grade(0.3)],
-            iteration_count=0,
+    def __init__(self):
+        self.grader = MagicMock(name="grader")
+        self.reformulator = MagicMock(name="reformulator")
+        self.generator = MagicMock(name="generator")
+        self.built: list[tuple[str, float]] = []
+
+    def __call__(self, model, temperature):
+        self.built.append((model, temperature))
+        if model == config.GENERATOR_MODEL:
+            return self.generator
+        if temperature == 0:
+            return SimpleNamespace(with_structured_output=lambda schema: self.grader)
+        return self.reformulator
+
+
+@pytest.fixture
+def llms(monkeypatch):
+    fake = FakeLLMs()
+    monkeypatch.setattr(nodes_mod, "_chat", fake)
+    return fake
+
+
+@pytest.fixture
+def chroma(monkeypatch):
+    """Patch the lazily imported Chroma + embeddings; return (Chroma class mock, store mock)."""
+    store = MagicMock(name="store")
+    store.similarity_search.return_value = [doc("one"), doc("two")]
+    chroma_cls = MagicMock(return_value=store)
+    monkeypatch.setattr("langchain_chroma.Chroma", chroma_cls)
+    monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", MagicMock())
+    return chroma_cls, store
+
+
+# --------------------------------------------------------------------------- #
+# route_after_grading (pure)
+# --------------------------------------------------------------------------- #
+class TestRouting:
+    @pytest.fixture
+    def route(self):
+        return make_nodes("crag_t")["route_after_grading"]
+
+    def test_generate_when_any_chunk_passes(self, route):
+        assert route(make_state(grade_results=[grade(0.8), grade(0.1)])) == "generate"
+
+    def test_generate_at_exact_threshold(self, route):
+        assert route(make_state(grade_results=[grade(0.7)])) == "generate"
+
+    def test_reformulate_while_attempts_remain(self, route):
+        for i in range(config.MAX_ITERATIONS):
+            assert route(make_state(grade_results=[grade(0.3)], iteration_count=i)) == "reformulate_query"
+
+    def test_not_found_once_attempts_exhausted(self, route):
+        for i in (config.MAX_ITERATIONS, config.MAX_ITERATIONS + 1):
+            assert route(make_state(grade_results=[grade(0.69)], iteration_count=i)) == "not_found"
+
+
+# --------------------------------------------------------------------------- #
+# retrieve
+# --------------------------------------------------------------------------- #
+class TestRetrieve:
+    def test_searches_user_collection_with_top_k(self, chroma):
+        chroma_cls, store = chroma
+        out = make_nodes("crag_alice")["retrieve"](make_state())
+
+        assert out == {"retrieved_docs": store.similarity_search.return_value}
+        store.similarity_search.assert_called_once_with("What is CRAG?", k=config.RETRIEVAL_TOP_K)
+        kwargs = chroma_cls.call_args.kwargs
+        assert kwargs["collection_name"] == "crag_alice"
+        assert kwargs["persist_directory"] == config.get_settings().chroma_persist_dir
+
+    def test_prefers_reformulated_query(self, chroma):
+        _, store = chroma
+        make_nodes("crag_alice")["retrieve"](make_state(reformulated_query="rewritten"))
+        assert store.similarity_search.call_args.args[0] == "rewritten"
+
+    def test_vectorstore_is_created_lazily_and_once(self, chroma):
+        chroma_cls, _ = chroma
+        nodes = make_nodes("crag_alice")
+        chroma_cls.assert_not_called()  # compiling a graph must not touch external services
+        nodes["retrieve"](make_state())
+        nodes["retrieve"](make_state())
+        chroma_cls.assert_called_once()
+
+    def test_collections_are_isolated_per_factory_call(self, chroma):
+        chroma_cls, _ = chroma
+        make_nodes("crag_alice")["retrieve"](make_state())
+        make_nodes("crag_bob")["retrieve"](make_state())
+        assert [c.kwargs["collection_name"] for c in chroma_cls.call_args_list] == ["crag_alice", "crag_bob"]
+
+
+# --------------------------------------------------------------------------- #
+# grade_documents
+# --------------------------------------------------------------------------- #
+class TestGradeDocuments:
+    def test_one_grade_per_doc_with_python_computed_relevance(self, llms):
+        llms.grader.invoke.side_effect = [_DocGrade(score=0.9, reason="good"), _DocGrade(score=0.69, reason="meh")]
+        out = make_nodes("c")["grade_documents"](
+            make_state(retrieved_docs=[doc(source="a.pdf"), doc(source="b.pdf")])
         )
-        assert route_after_grading(state) == "generate"
 
-    def test_returns_generate_when_all_docs_pass(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.9), _make_grade(0.75)],
-            iteration_count=0,
-        )
-        assert route_after_grading(state) == "generate"
-
-    def test_returns_generate_at_exact_threshold(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.7)],
-            iteration_count=0,
-        )
-        assert route_after_grading(state) == "generate"
-
-    def test_returns_reformulate_when_no_pass_iter_0(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.3), _make_grade(0.5)],
-            iteration_count=0,
-        )
-        assert route_after_grading(state) == "reformulate_query"
-
-    def test_returns_reformulate_when_no_pass_iter_1(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.3)],
-            iteration_count=1,
-        )
-        assert route_after_grading(state) == "reformulate_query"
-
-    def test_returns_not_found_when_no_pass_iter_2(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.3)],
-            iteration_count=2,
-        )
-        assert route_after_grading(state) == "not_found"
-
-    def test_returns_not_found_when_no_pass_iter_above_2(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.1)],
-            iteration_count=5,
-        )
-        assert route_after_grading(state) == "not_found"
-
-    def test_below_threshold_does_not_trigger_generate(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.69)],
-            iteration_count=0,
-        )
-        assert route_after_grading(state) != "generate"
-
-
-# ---------------------------------------------------------------------------
-# not_found node
-# ---------------------------------------------------------------------------
-
-class TestNotFoundNode:
-    def test_exact_refusal_string_format(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.45, reason="off-topic content")],
-        )
-        result = not_found(state)
-        answer = result["final_answer"]
-        assert "Best relevance score:" in answer
-        assert "0.45" in answer
-        assert "off-topic content" in answer
-
-    def test_score_rounded_to_2_decimals(self):
-        state = _make_state(
-            grade_results=[_make_grade(0.333333, reason="irrelevant")],
-        )
-        result = not_found(state)
-        answer = result["final_answer"]
-        assert "0.33" in answer
-
-    def test_picks_highest_score_from_multiple_results(self):
-        state = _make_state(
-            grade_results=[
-                _make_grade(0.3, reason="low relevance"),
-                _make_grade(0.55, reason="best match"),
-                _make_grade(0.2, reason="completely off"),
-            ],
-        )
-        result = not_found(state)
-        answer = result["final_answer"]
-        assert "0.55" in answer
-        assert "best match" in answer
-
-    def test_reason_appears_verbatim(self):
-        reason_text = "The document discusses unrelated financial topics"
-        state = _make_state(
-            grade_results=[_make_grade(0.4, reason=reason_text)],
-        )
-        result = not_found(state)
-        assert reason_text in result["final_answer"]
-
-    def test_returns_only_final_answer_key(self):
-        state = _make_state(grade_results=[_make_grade(0.3)])
-        result = not_found(state)
-        assert list(result.keys()) == ["final_answer"]
-
-    def test_empty_grade_results_does_not_raise(self):
-        state = _make_state(grade_results=[])
-        result = not_found(state)
-        assert "final_answer" in result
-        assert result["final_answer"] is not None
-
-
-# ---------------------------------------------------------------------------
-# grade_documents node
-# ---------------------------------------------------------------------------
-
-class TestGradeDocumentsNode:
-    def _mock_grader_output(self, score: float, reason: str = "test"):
-        """Return a mock GradeOutput-like object."""
-        mock = MagicMock()
-        mock.score = score
-        mock.reason = reason
-        mock.relevant = score >= 0.7
-        return mock
-
-    def test_produces_one_grade_per_doc(self):
-        docs = [_make_doc("content A"), _make_doc("content B"), _make_doc("content C")]
-        state = _make_state(retrieved_docs=docs)
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.side_effect = [
-            self._mock_grader_output(0.8),
-            self._mock_grader_output(0.4),
-            self._mock_grader_output(0.9),
+        assert out["grade_results"] == [
+            {"doc_id": "a.pdf", "score": 0.9, "relevant": True, "reason": "good"},
+            {"doc_id": "b.pdf", "score": 0.69, "relevant": False, "reason": "meh"},
         ]
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
 
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = grade_documents(state)
-
-        assert len(result["grade_results"]) == 3
-
-    def test_relevant_true_when_score_above_threshold(self):
-        docs = [_make_doc()]
-        state = _make_state(retrieved_docs=docs)
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = self._mock_grader_output(score=0.85)
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = grade_documents(state)
-
-        assert result["grade_results"][0]["relevant"] is True
-        assert result["grade_results"][0]["score"] == 0.85
-
-    def test_relevant_false_when_score_below_threshold(self):
-        docs = [_make_doc()]
-        state = _make_state(retrieved_docs=docs)
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = self._mock_grader_output(score=0.5)
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = grade_documents(state)
-
-        assert result["grade_results"][0]["relevant"] is False
-
-    def test_relevant_computed_from_score_not_trusted_from_llm(self):
-        """LLM returns relevant=True but score=0.3 — Python should set relevant=False."""
-        docs = [_make_doc()]
-        state = _make_state(retrieved_docs=docs)
-
-        inconsistent_output = MagicMock()
-        inconsistent_output.score = 0.3
-        inconsistent_output.reason = "somewhat related"
-        inconsistent_output.relevant = True  # LLM says True but score is 0.3
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = inconsistent_output
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = grade_documents(state)
-
-        # Python recomputes: 0.3 < 0.7 → relevant must be False
-        assert result["grade_results"][0]["relevant"] is False
-
-    def test_returns_only_grade_results_key(self):
-        docs = [_make_doc()]
-        state = _make_state(retrieved_docs=docs)
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = self._mock_grader_output(0.6)
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = grade_documents(state)
-
-        assert list(result.keys()) == ["grade_results"]
-
-
-# ---------------------------------------------------------------------------
-# generate node — filtering behaviour
-# ---------------------------------------------------------------------------
-
-class TestGenerateNode:
-    def test_only_passing_docs_in_context(self):
-        """Only docs with score >= 0.7 must appear in the LLM call."""
-        doc_a = _make_doc("relevant content", "a.pdf")
-        doc_b = _make_doc("irrelevant content", "b.pdf")
-        state = _make_state(
-            retrieved_docs=[doc_a, doc_b],
-            grade_results=[
-                _make_grade(0.85, doc_id="a.pdf_0"),
-                _make_grade(0.30, doc_id="b.pdf_1"),
-            ],
+    def test_uses_active_query_and_unknown_source_fallback(self, llms):
+        llms.grader.invoke.return_value = _DocGrade(score=0.5, reason="r")
+        nodes = make_nodes("c")
+        out = nodes["grade_documents"](
+            make_state(reformulated_query="better", retrieved_docs=[Document(page_content="x", metadata={})])
         )
 
-        mock_response = MagicMock()
-        mock_response.content = "Generated answer."
-        mock_llm = MagicMock()
-        mock_llm.invoke.return_value = mock_response
+        assert out["grade_results"][0]["doc_id"] == "unknown"
+        prompt = llms.grader.invoke.call_args.args[0][1].content
+        assert "better" in prompt and "What is CRAG?" not in prompt
 
-        captured_prompt = {}
+    def test_grader_is_deterministic_and_built_once(self, llms):
+        llms.grader.invoke.return_value = _DocGrade(score=0.5, reason="r")
+        nodes = make_nodes("c")
+        nodes["grade_documents"](make_state(retrieved_docs=[doc(), doc()]))
+        nodes["grade_documents"](make_state(retrieved_docs=[doc()]))
+        assert llms.built == [(config.GRADER_MODEL, 0)]
 
-        def capture_invoke(prompt):
-            captured_prompt["value"] = prompt
-            return mock_response
 
-        mock_llm.invoke.side_effect = capture_invoke
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = generate(state)
-
-        # doc_a content must appear in the prompt; doc_b must not
-        assert "relevant content" in captured_prompt["value"]
-        assert "irrelevant content" not in captured_prompt["value"]
-        assert result["final_answer"] == "Generated answer."
-
-    def test_returns_only_final_answer_key(self):
-        doc = _make_doc("content")
-        state = _make_state(
-            retrieved_docs=[doc],
-            grade_results=[_make_grade(0.9)],
+# --------------------------------------------------------------------------- #
+# reformulate_query
+# --------------------------------------------------------------------------- #
+class TestReformulate:
+    def test_uses_best_failed_reason_and_increments(self, llms):
+        llms.reformulator.invoke.return_value = MagicMock(content="  better question  ")
+        out = make_nodes("c")["reformulate_query"](
+            make_state(grade_results=[grade(0.2, "worst"), grade(0.6, "closest")], iteration_count=1)
         )
-        mock_response = MagicMock()
-        mock_response.content = "answer"
-        mock_llm = MagicMock()
-        mock_llm.invoke.return_value = mock_response
 
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm):
-            result = generate(state)
+        assert out == {"reformulated_query": "better question", "iteration_count": 2}
+        prompt = llms.reformulator.invoke.call_args.args[0][1].content
+        assert "closest" in prompt and "worst" not in prompt and "What is CRAG?" in prompt
+        assert llms.built == [(config.GRADER_MODEL, 0.3)]
 
-        assert list(result.keys()) == ["final_answer"]
+    def test_reformulator_is_built_once(self, llms):
+        llms.reformulator.invoke.return_value = MagicMock(content="q")
+        nodes = make_nodes("c")
+        state = make_state(grade_results=[grade(0.2)])
+        nodes["reformulate_query"](state)
+        nodes["reformulate_query"](state)
+        assert llms.built == [(config.GRADER_MODEL, 0.3)]
 
 
-# ---------------------------------------------------------------------------
-# build_graph integration smoke test
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- #
+# generate / not_found
+# --------------------------------------------------------------------------- #
+class TestGenerate:
+    def test_only_passing_chunks_reach_the_prompt_with_citations(self, llms):
+        llms.generator.invoke.return_value = MagicMock(content="the answer")
+        out = make_nodes("c")["generate"](make_state(
+            retrieved_docs=[doc("GOOD", "a.pdf", 2), doc("BAD", "b.pdf", 0), doc("OK", "c.pdf", 5)],
+            grade_results=[grade(0.9), grade(0.2), grade(0.7)],
+        ))
 
+        assert out == {"final_answer": "the answer"}
+        human = llms.generator.invoke.call_args.args[0][1].content
+        assert "GOOD" in human and "OK" in human and "BAD" not in human
+        assert "[a.pdf p.2]" in human and "[c.pdf p.5]" in human
+        assert llms.built == [(config.GENERATOR_MODEL, 0.1)]
+
+    def test_generator_is_built_once(self, llms):
+        llms.generator.invoke.return_value = MagicMock(content="x")
+        nodes = make_nodes("c")
+        state = make_state(retrieved_docs=[doc()], grade_results=[grade(0.9)])
+        nodes["generate"](state)
+        nodes["generate"](state)
+        assert llms.built == [(config.GENERATOR_MODEL, 0.1)]
+
+    def test_answers_the_reformulated_query_when_present(self, llms):
+        llms.generator.invoke.return_value = MagicMock(content="x")
+        make_nodes("c")["generate"](make_state(
+            reformulated_query="rewritten", retrieved_docs=[doc()], grade_results=[grade(0.9)],
+        ))
+        assert "rewritten" in llms.generator.invoke.call_args.args[0][1].content
+
+
+class TestNotFound:
+    def test_refusal_contains_best_score_and_reason_verbatim(self):
+        out = make_nodes("c")["not_found"](make_state(grade_results=[grade(0.3, "low"), grade(0.55, "closest one")]))
+        assert out == {"final_answer": (
+            "I couldn't find relevant information in your documents. "
+            "(Best relevance score: 0.55 — reason: 'closest one')"
+        )}
+
+    def test_without_grades_returns_plain_refusal(self):
+        out = make_nodes("c")["not_found"](make_state(grade_results=[]))
+        assert out == {"final_answer": "I couldn't find relevant information in your documents."}
+
+
+# --------------------------------------------------------------------------- #
+# model factory
+# --------------------------------------------------------------------------- #
+def test_chat_models_are_bounded_by_timeout_and_retries():
+    with patch("langchain_openai.ChatOpenAI") as chat:
+        result = nodes_mod._chat("gpt-4o", 0.1)
+
+    chat.assert_called_once_with(
+        model="gpt-4o", temperature=0.1,
+        timeout=config.LLM_TIMEOUT_SECONDS, max_retries=config.LLM_MAX_RETRIES,
+    )
+    assert result is chat.return_value
+
+
+# --------------------------------------------------------------------------- #
+# graph assembly (end to end through the real state machine, fake LLMs)
+# --------------------------------------------------------------------------- #
 class TestBuildGraph:
-    def test_build_graph_returns_compilable_graph(self):
-        """build_graph() must not raise and must return an invocable object."""
-        from graph.graph import build_graph
+    def run(self, llms, chroma, scores_per_attempt, final="ANSWER"):
+        llms.grader.invoke.side_effect = [
+            _DocGrade(score=s, reason=f"r{s}") for scores in scores_per_attempt for s in scores
+        ]
+        llms.reformulator.invoke.return_value = MagicMock(content="reworded")
+        llms.generator.invoke.return_value = MagicMock(content=final)
+        return build_graph("crag_alice").invoke(make_state())
 
-        # Mock all LLM and retriever calls to avoid API calls
-        mock_docs = [_make_doc("test content")]
-        mock_grade_output = MagicMock()
-        mock_grade_output.score = 0.9
-        mock_grade_output.reason = "highly relevant"
+    def test_compiling_touches_no_external_service(self, llms, chroma):
+        build_graph("crag_alice")
+        chroma[0].assert_not_called()
+        assert llms.built == []
 
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = mock_grade_output
+    def test_generates_on_first_pass_when_a_chunk_passes(self, llms, chroma):
+        state = self.run(llms, chroma, [[0.9, 0.2]])
+        assert state["final_answer"] == "ANSWER"
+        assert state["iteration_count"] == 0 and state["reformulated_query"] is None
 
-        mock_gen_response = MagicMock()
-        mock_gen_response.content = "Test answer"
+    def test_reformulates_then_generates(self, llms, chroma):
+        state = self.run(llms, chroma, [[0.2, 0.3], [0.8, 0.1]])
+        assert state["final_answer"] == "ANSWER"
+        assert state["iteration_count"] == 1 and state["reformulated_query"] == "reworded"
 
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-        mock_llm.invoke.return_value = mock_gen_response
-
-        mock_vectorstore = MagicMock()
-        mock_vectorstore.similarity_search.return_value = mock_docs
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm), \
-             patch("graph.nodes._get_retriever", return_value=mock_vectorstore):
-            graph = build_graph()
-            result = graph.invoke({
-                "query": "What is CRAG?",
-                "reformulated_query": None,
-                "retrieved_docs": [],
-                "grade_results": [],
-                "final_answer": None,
-                "iteration_count": 0,
-            })
-
-        assert result is not None
-        assert result.get("final_answer") is not None
-
-    def test_iteration_count_never_exceeds_2(self):
-        """Even with persistent low grades, iteration_count must stop at 2."""
-        from graph.graph import build_graph
-
-        # All docs fail grading — forces reformulation loop
-        mock_docs = [_make_doc("irrelevant")]
-        mock_grade_output = MagicMock()
-        mock_grade_output.score = 0.1
-        mock_grade_output.reason = "not relevant at all"
-
-        mock_grader = MagicMock()
-        mock_grader.invoke.return_value = mock_grade_output
-
-        mock_reformulate_response = MagicMock()
-        mock_reformulate_response.content = "reformulated query"
-
-        mock_llm = MagicMock()
-        mock_llm.with_structured_output.return_value = mock_grader
-        mock_llm.invoke.return_value = mock_reformulate_response
-
-        mock_vectorstore = MagicMock()
-        mock_vectorstore.similarity_search.return_value = mock_docs
-
-        with patch("graph.nodes.ChatOpenAI", return_value=mock_llm), \
-             patch("graph.nodes._get_retriever", return_value=mock_vectorstore):
-            graph = build_graph()
-            result = graph.invoke({
-                "query": "unanswerable question",
-                "reformulated_query": None,
-                "retrieved_docs": [],
-                "grade_results": [],
-                "final_answer": None,
-                "iteration_count": 0,
-            })
-
-        assert result["iteration_count"] <= 2
-        assert "Best relevance score:" in result["final_answer"]
-
-
-# ---------------------------------------------------------------------------
-# Coverage additions: retriever factory, reformulation fallback, generate guard
-# ---------------------------------------------------------------------------
-
-class TestGetRetriever:
-    def test_builds_chroma_store_for_crag_corpus(self):
-        import graph.nodes as nodes
-
-        nodes._get_retriever.cache_clear()
-        with patch.object(nodes, "OpenAIEmbeddings") as emb, patch.object(nodes, "Chroma") as chroma:
-            store = nodes._get_retriever()
-            assert nodes._get_retriever() is store  # cached: built once per process
-            chroma.assert_called_once()
-        nodes._get_retriever.cache_clear()
-
-        emb.assert_called_once_with(model="text-embedding-3-small")
-        kwargs = chroma.call_args.kwargs
-        assert kwargs["collection_name"] == "crag_corpus"
-        assert kwargs["persist_directory"] == nodes.CHROMA_PERSIST_DIR
-        assert store is chroma.return_value
-
-
-class TestReformulateQueryNode:
-    def test_uses_reason_of_best_scoring_failed_grade_and_increments(self):
-        from graph.nodes import reformulate_query
-
-        llm = MagicMock()
-        llm.invoke.return_value = MagicMock(content="  better query  ")
-        state = _make_state(
-            grade_results=[_make_grade(0.2, "worst"), _make_grade(0.6, "closest")],
-            iteration_count=1,
-        )
-        with patch("graph.nodes.ChatOpenAI", return_value=llm):
-            out = reformulate_query(state)
-
-        assert out == {"reformulated_query": "better query", "iteration_count": 2}
-        assert "closest" in llm.invoke.call_args.args[0]
-        assert "worst" not in llm.invoke.call_args.args[0]
-
-    def test_empty_grade_results_does_not_raise(self):
-        from graph.nodes import reformulate_query
-
-        llm = MagicMock()
-        llm.invoke.return_value = MagicMock(content="q2")
-        with patch("graph.nodes.ChatOpenAI", return_value=llm):
-            out = reformulate_query(_make_state(grade_results=[]))
-
-        assert out["reformulated_query"] == "q2"
-        assert out["iteration_count"] == 1
-
-
-class TestGenerateGuard:
-    def test_no_passing_docs_returns_fallback_without_calling_llm(self):
-        state = _make_state(
-            retrieved_docs=[_make_doc("a")],
-            grade_results=[_make_grade(0.1)],
-        )
-        with patch("graph.nodes.ChatOpenAI") as llm_cls:
-            out = generate(state)
-
-        llm_cls.assert_not_called()
-        assert out == {"final_answer": "Unable to generate answer: no relevant context."}
-
-
-class TestLlmFactory:
-    def test_llm_is_bounded_by_timeout_and_retries(self):
-        import graph.nodes as nodes
-        from config import LLM_MAX_RETRIES, LLM_TIMEOUT_SECONDS
-
-        with patch.object(nodes, "ChatOpenAI") as chat:
-            nodes._llm("gpt-4o-mini")
-
-        chat.assert_called_once_with(
-            model="gpt-4o-mini", temperature=0,
-            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES,
-        )
-
-    def test_retrieve_uses_configured_top_k(self):
-        import graph.nodes as nodes
-        from config import RETRIEVAL_TOP_K
-
-        store = MagicMock()
-        store.similarity_search.return_value = []
-        with patch.object(nodes, "_get_retriever", return_value=store):
-            nodes.retrieve(_make_state(reformulated_query="rewritten"))
-
-        store.similarity_search.assert_called_once_with("rewritten", k=RETRIEVAL_TOP_K)
+    def test_gives_up_after_the_iteration_cap(self, llms, chroma):
+        state = self.run(llms, chroma, [[0.2, 0.3]] * 3)
+        assert state["final_answer"].startswith("I couldn't find relevant information")
+        assert state["iteration_count"] == config.MAX_ITERATIONS
+        llms.generator.invoke.assert_not_called()
+        assert chroma[1].similarity_search.call_count == config.MAX_ITERATIONS + 1

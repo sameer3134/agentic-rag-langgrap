@@ -10,7 +10,7 @@ from config import ConfigError, get_settings, validate_for_runtime
 
 ENV_NAMES = (
     "APP_ENV", "OPENAI_API_KEY", "BACKEND_API_KEY", "CHROMA_PERSIST_DIR", "UPLOAD_DIR",
-    "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "ENABLE_OBSERVABILITY", "LOG_LEVEL",
+    "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY", "LOG_LEVEL",
 )
 
 
@@ -27,6 +27,7 @@ def test_defaults():
     assert s.upload_dir == Path("data/uploads")
     assert s.phoenix_port == 6006
     assert s.phoenix_public_url == "http://localhost:6006"
+    assert s.phoenix_collector_endpoint == "http://localhost:6006/v1/traces"
     assert s.enable_observability is True
     assert s.log_level == "INFO"
     assert s.openai_api_key is None and s.backend_api_key is None
@@ -40,7 +41,9 @@ def test_reads_environment(monkeypatch):
     monkeypatch.setenv("PHOENIX_PORT", "7000")
     monkeypatch.setenv("LOG_LEVEL", "debug")
     monkeypatch.setenv("ENABLE_OBSERVABILITY", "off")
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006/v1/traces")
     s = get_settings()
+    assert s.phoenix_collector_endpoint == "http://phoenix:6006/v1/traces"
     assert s.is_production
     assert s.openai_api_key == "sk-x"
     assert s.chroma_persist_dir == "/data/chroma"
@@ -116,4 +119,5 @@ def test_static_constants_match_the_spec():
     assert (config.CHUNK_SIZE, config.CHUNK_OVERLAP) == (1000, 200)
     assert config.GRADER_MODEL == "gpt-4o-mini" and config.GENERATOR_MODEL == "gpt-4o"
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
-    assert config.CHROMA_COLLECTION == "crag_corpus"
+    assert config.COLLECTION_PREFIX == "crag_"
+    assert config.MAX_USER_NAME_LENGTH == 64

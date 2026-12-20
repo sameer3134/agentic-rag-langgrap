@@ -1,230 +1,78 @@
-"""Unit tests for observability.py.
-
-Run with: pytest tests/test_observability.py -v
-No OPENAI_API_KEY or live Phoenix server required — all external calls mocked.
-"""
+"""observability.py: OTLP export to a standalone Phoenix; never breaks the app."""
 from __future__ import annotations
 
-import importlib
-import os
+import logging
 import sys
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock
 
 import pytest
 
-
-def _fresh_observability():
-    """Return a freshly reloaded observability module with _initialized reset.
-
-    Injects mock stubs for 'phoenix' and 'openinference.instrumentation.langchain'
-    into sys.modules before reloading so the module-level imports succeed without
-    requiring the actual packages or their transitive dependencies (e.g. pandas).
-    """
-    # Build fresh mocks so each test gets an independent set of objects
-    mock_px_module = MagicMock()
-    mock_instr_module = MagicMock()
-    mock_instr_cls = MagicMock()
-    mock_instr_module.LangChainInstrumentor = mock_instr_cls
-
-    # Inject before reload so the top-level imports in observability.py resolve
-    sys.modules["phoenix"] = mock_px_module
-    sys.modules.setdefault("openinference", MagicMock())
-    sys.modules.setdefault("openinference.instrumentation", MagicMock())
-    sys.modules["openinference.instrumentation.langchain"] = mock_instr_module
-
-    import observability
-    importlib.reload(observability)
-    return observability
+import observability
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _make_mock_px():
-    mock_px = MagicMock()
-    mock_session = MagicMock()
-    mock_px.active_session.return_value = mock_session
-    return mock_px
+@pytest.fixture(autouse=True)
+def fresh(monkeypatch):
+    monkeypatch.setattr(observability, "_initialized", False)
+    monkeypatch.delenv("PHOENIX_PORT", raising=False)
+    monkeypatch.delenv("PHOENIX_COLLECTOR_ENDPOINT", raising=False)
 
 
-def _make_mock_instrumentor_cls():
-    mock_cls = MagicMock()
-    mock_instance = MagicMock()
-    mock_cls.return_value = mock_instance
-    return mock_cls
+@pytest.fixture
+def phoenix(monkeypatch):
+    otel = MagicMock(name="phoenix.otel")
+    instr = MagicMock(name="instrumentation")
+    monkeypatch.setitem(sys.modules, "phoenix", MagicMock())
+    monkeypatch.setitem(sys.modules, "phoenix.otel", otel)
+    monkeypatch.setitem(sys.modules, "openinference", MagicMock())
+    monkeypatch.setitem(sys.modules, "openinference.instrumentation", MagicMock())
+    monkeypatch.setitem(sys.modules, "openinference.instrumentation.langchain", instr)
+    return SimpleOtel(otel.register, instr.LangChainInstrumentor)
 
 
-# ---------------------------------------------------------------------------
-# First-call behaviour
-# ---------------------------------------------------------------------------
-
-class TestSetupObservabilityFirstCall:
-    def test_setup_called_once_launches_phoenix(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-        monkeypatch.setenv("PHOENIX_PORT", "6006")
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-
-        mock_px.launch_app.assert_called_once()
-
-    def test_notebook_environment_streamlit(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-
-        _, kwargs = mock_px.launch_app.call_args
-        assert kwargs.get("notebook_environment") == "streamlit"
-
-    def test_phoenix_port_default(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-        monkeypatch.delenv("PHOENIX_PORT", raising=False)
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-
-        _, kwargs = mock_px.launch_app.call_args
-        assert kwargs.get("port") == 6006
-
-    def test_phoenix_port_override(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-        monkeypatch.setenv("PHOENIX_PORT", "7777")
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-
-        _, kwargs = mock_px.launch_app.call_args
-        assert kwargs.get("port") == 7777
-
-    def test_instruments_langchain_once(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-
-        mock_instr_cls.return_value.instrument.assert_called_once()
+class SimpleOtel:
+    def __init__(self, register, instrumentor):
+        self.register = register
+        self.instrumentor = instrumentor
 
 
-# ---------------------------------------------------------------------------
-# Idempotency
-# ---------------------------------------------------------------------------
+def test_registers_exporter_and_instruments_langchain(phoenix):
+    observability.setup_observability()
 
-class TestSetupObservabilityIdempotency:
-    def test_double_call_does_not_relaunch_phoenix(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-            obs.setup_observability()
-
-        assert mock_px.launch_app.call_count == 1
-
-    def test_double_call_does_not_instrument_twice(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-            obs.setup_observability()
-
-        assert mock_instr_cls.return_value.instrument.call_count == 1
-
-    def test_triple_call_launch_count_still_one(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", str(tmp_path / "traces"))
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
-            obs.setup_observability()
-            obs.setup_observability()
-
-        assert mock_px.launch_app.call_count == 1
+    phoenix.register.assert_called_once_with(project_name="crag-pipeline", endpoint="http://localhost:6006/v1/traces")
+    phoenix.instrumentor.return_value.instrument.assert_called_once_with()
 
 
-# ---------------------------------------------------------------------------
-# Directory creation and env var propagation
-# ---------------------------------------------------------------------------
+def test_endpoint_follows_port_and_can_be_overridden(phoenix, monkeypatch):
+    monkeypatch.setenv("PHOENIX_PORT", "7007")
+    observability.setup_observability()
+    assert phoenix.register.call_args.kwargs["endpoint"] == "http://localhost:7007/v1/traces"
 
-class TestSetupObservabilityDirAndEnv:
-    def test_trace_dir_created_if_absent(self, tmp_path, monkeypatch):
-        trace_dir = str(tmp_path / "new_traces_dir")
-        assert not os.path.isdir(trace_dir)
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", trace_dir)
+    monkeypatch.setattr(observability, "_initialized", False)
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006/v1/traces")
+    observability.setup_observability()
+    assert phoenix.register.call_args.kwargs["endpoint"] == "http://phoenix:6006/v1/traces"
 
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
 
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
+def test_is_idempotent(phoenix):
+    for _ in range(3):
+        observability.setup_observability()
+    phoenix.register.assert_called_once()
+    phoenix.instrumentor.return_value.instrument.assert_called_once()
 
-        assert os.path.isdir(trace_dir)
 
-    def test_phoenix_working_dir_env_set(self, tmp_path, monkeypatch):
-        trace_dir = str(tmp_path / "traces")
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", trace_dir)
+def test_failure_is_logged_not_raised_and_not_retried(phoenix, caplog):
+    phoenix.register.side_effect = ConnectionError("phoenix down")
+    with caplog.at_level(logging.WARNING, logger="observability"):
+        observability.setup_observability()
+        observability.setup_observability()
 
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
+    assert "Observability unavailable" in caplog.text and "phoenix down" in caplog.text
+    phoenix.register.assert_called_once()  # marked initialised: no retry storm per request
 
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            obs.setup_observability()
 
-        assert os.environ.get("PHOENIX_WORKING_DIR") == trace_dir
-
-    def test_trace_dir_already_exists_does_not_raise(self, tmp_path, monkeypatch):
-        trace_dir = str(tmp_path / "existing_traces")
-        os.makedirs(trace_dir)
-        monkeypatch.setenv("PHOENIX_TRACE_DIR", trace_dir)
-
-        mock_px = _make_mock_px()
-        mock_instr_cls = _make_mock_instrumentor_cls()
-
-        obs = _fresh_observability()
-        with patch.object(obs, "px", mock_px), \
-             patch.object(obs, "LangChainInstrumentor", mock_instr_cls):
-            # Should not raise even though directory already exists
-            obs.setup_observability()
+def test_missing_packages_are_tolerated(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "phoenix", None)  # makes `import phoenix...` raise ImportError
+    monkeypatch.setitem(sys.modules, "phoenix.otel", None)
+    with caplog.at_level(logging.WARNING, logger="observability"):
+        observability.setup_observability()
+    assert "Observability unavailable" in caplog.text

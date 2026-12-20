@@ -9,8 +9,7 @@ Two kinds of settings live here:
   read and validated by ``get_settings()``.
 
 Nothing else in the backend should call ``os.getenv`` for application config.
-(``observability.py`` still reads PHOENIX_* itself at call time because its
-tests exercise that contract.)
+The environment is loaded here once; modules take values from ``get_settings()``.
 """
 from __future__ import annotations
 
@@ -25,7 +24,9 @@ load_dotenv()
 # --------------------------------------------------------------------------- #
 # Static constants
 # --------------------------------------------------------------------------- #
-CHROMA_COLLECTION = "crag_corpus"
+COLLECTION_PREFIX = "crag_"  # per-user Chroma collection: crag_{slug}
+MAX_USER_NAME_LENGTH = 64
+MAX_SLUG_LENGTH = 50  # keeps collection names well inside Chroma's 63-char limit
 EMBEDDING_MODEL = "text-embedding-3-small"
 GRADER_MODEL = "gpt-4o-mini"
 GENERATOR_MODEL = "gpt-4o"
@@ -45,6 +46,7 @@ MAX_QUERY_LENGTH = 2_000
 MAX_UPLOAD_FILES = 20
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_FILENAME_LENGTH = 200
+MAX_GRAPH_CACHE = 64  # compiled graphs kept in memory (one per active workspace)
 
 MIN_API_KEY_LENGTH = 16
 
@@ -69,6 +71,7 @@ class Settings:
     phoenix_port: int
     phoenix_public_url: str
     enable_observability: bool
+    phoenix_collector_endpoint: str
     log_level: str
 
     @property
@@ -131,6 +134,7 @@ def get_settings() -> Settings:
         phoenix_port=port,
         phoenix_public_url=(_env("PHOENIX_PUBLIC_URL") or f"http://localhost:{port}").rstrip("/"),
         enable_observability=enable_observability,
+        phoenix_collector_endpoint=_env("PHOENIX_COLLECTOR_ENDPOINT") or f"http://localhost:{port}/v1/traces",
         log_level=log_level,
     )
 

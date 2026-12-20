@@ -2,6 +2,7 @@ import { BACKEND_ROUTES, LIMITS, TIMEOUTS_MS } from "@/lib/config";
 import { backendFetch } from "@/lib/server/backend";
 import { getRequestId, jsonError, jsonOk, toErrorResponse } from "@/lib/server/http";
 import type { IngestResult } from "@/lib/types";
+import { validateUserName } from "@/lib/user";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,9 @@ export async function POST(request: Request): Promise<Response> {
     return jsonError("Expected a multipart/form-data upload.", 400, requestId);
   }
 
+  const user = validateUserName(form.get("user"));
+  if (!user.ok) return jsonError(user.error, 400, requestId);
+
   const files = form.getAll("files").filter((f): f is File => f instanceof File);
   if (files.length === 0) return jsonError("Attach at least one PDF.", 400, requestId);
   if (files.length > LIMITS.maxFiles) {
@@ -35,6 +39,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const rejected: string[] = [];
   const outbound = new FormData();
+  outbound.append("user", user.name);
   for (const file of files) {
     if (!isPdf(file)) rejected.push(`${file.name}: not a PDF`);
     else if (file.size > LIMITS.maxFileBytes) rejected.push(`${file.name}: larger than ${MAX_FILE_MB} MB`);

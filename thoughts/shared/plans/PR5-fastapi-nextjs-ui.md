@@ -25,6 +25,18 @@ This amendment **supersedes** the file paths, Assumption 3 and the CORS and prox
 
 Adds `backend/config.py` (static constants plus validated settings with production fail-fast), `frontend/lib/config.ts` and `frontend/lib/server/env.ts` (zod-validated, memoised), a structured logger, request ids end to end, error redaction, a streaming upload path with size and `%PDF-` checks, a request-size guard in the BFF, security headers, `/healthz`, `/docs` off in production, `error.tsx`, accessibility fixes, boot-time validation that exits in production, Dockerfiles and a compose file. A review pass fixed: the logger throwing when env was invalid; exception text leaking via the 500 handler; unbounded in-memory uploads; non-atomic writes; per-query vector-store construction; missing LLM timeouts; duplicate React keys. Tests: backend 96, frontend 84, both at 100% with the 95% gate. Production smoke test confirmed headers, auth, request-id echo, the 413 guard, and that the server exits when the key is missing. **Docker images were not built** (daemon unavailable).
 
+### Amendment 3: reconciled with master
+
+`origin/master` had moved 25 commits (Streamlit deploy fixes, per-user isolation, a rewritten observability module, a Ragas `eval.py`). This branch merged it. Decisions:
+
+- **Master's domain code is the base**: `make_nodes(collection_name)` / `build_graph(collection_name)`, `ingest_pdfs(paths, collection_name)`, `langchain_chroma`, standalone Phoenix over OTLP, `user_id` in state. It was moved into `backend/` and wired to `backend/config.py` (constants, bounded LLM calls).
+- **Streamlit is removed** (`app.py`, `tests/test_app.py`, the Streamlit devcontainer); the FastAPI + Next.js stack replaces it. This retires master's Streamlit Cloud deployment path.
+- **Workspaces carry through the stack**: a name gate in the UI (`localStorage`), `user` in the BFF and API contracts, `workspace.py` for `name → crag_{slug}`, per-user upload directories, a bounded per-collection graph cache. Isolation is by namespace, not authentication.
+- **Observability** is now a separate Phoenix server (a compose service); the old in-process Phoenix and single-worker caveat are gone. `PHOENIX_COLLECTOR_ENDPOINT` was added to settings.
+- **Master's tests for graph, ingest and observability were stale** (they tested the pre-refactor API and failed on master itself); they were rewritten for the factory design. `eval.py` was fixed to build a per-user graph (`EVAL_USER`) and is excluded from the coverage gate because it needs live OpenAI and Ragas, whose 0.2-style calls were not verified.
+- `HLD.md` was rewritten for the new architecture.
+- Final counts: backend 116 tests, frontend 102, both 100% with the 95% gate.
+
 New tasks added by the amendment: **T9** move to `backend/` and add root workspace; **T10** BFF route handlers and server modules; **T11** frontend tests and coverage gate; **T12** backend coverage additions (auth, lifespan, ingest/graph edge cases).
 
 Verified by a live smoke test: the real FastAPI app (graph and Phoenix stubbed) with `BACKEND_API_KEY` set, plus the real `next start`. A direct backend call without the key returned 401; BFF health, query, blank-query (400) and mixed PDF/non-PDF ingest all behaved as specified.

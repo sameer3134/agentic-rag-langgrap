@@ -4,20 +4,20 @@ A self-correcting RAG pipeline over a closed corpus of PDFs, built on the **Corr
 
 The repo is one package with two services: a **FastAPI backend** that owns the pipeline, and a **Next.js frontend** that acts as a **BFF** (backend-for-frontend), so the browser never talks to FastAPI directly.
 
-> **Status:** ingestion, the CRAG graph, observability, the API and the UI are implemented. Ragas evaluation (`backend/eval.py`) is still a stub (PR #6).
+> **Status:** ingestion, the CRAG graph, per-user workspaces, observability, the API and the UI are implemented. `backend/eval.py` (Ragas) exists but needs live OpenAI and has not been run end to end; it is excluded from the coverage gate.
 
 ## Architecture
 
 ```
  Browser ──► Next.js (frontend/) ──────────────► FastAPI (backend/) ──► Chroma, OpenAI
             React UI + BFF route handlers        LangGraph CRAG          │
-            /api/health /api/ingest /api/query   /api/* + X-API-Key      └──► Phoenix :6006
+            /api/health /api/ingest /api/query   /api/* + X-API-Key      └─OTLP─► Phoenix :6006 (separate server)
 ```
 
 **Why a BFF?** The browser only sees `/api/*` on the Next.js origin. The BFF:
 
 - keeps the backend URL and the `BACKEND_API_KEY` secret server-side, so FastAPI needs no CORS and is not reachable by browsers;
-- validates input (blank or over-long questions, non-PDFs, file count and size) before it reaches the backend;
+- validates input (workspace name, blank or over-long questions, non-PDFs, file count and size) before it reaches the backend;
 - reshapes backend responses into UI view models (`answer`, `chunks[].pageLabel`, `chunks[].passed`, ...);
 - maps failures to safe messages: backend down → 502, timeout → 504, backend internals are never leaked.
 
@@ -47,6 +47,10 @@ The repo is one package with two services: a **FastAPI backend** that owns the p
 
 Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generate`; none pass and `iteration_count < 2` → `reformulate_query`; otherwise → `not_found`. There is no web-search fallback.
 
+### Workspaces (per-user isolation)
+
+The UI asks for a name on first visit (remembered in the browser). Each name maps to its own Chroma collection (`Alice B.` → `crag_alice_b`), so one user's PDFs are never retrieved for another. **This is isolation by namespace, not authentication**: anyone who knows a name can open that workspace, and names that slug alike share one. Put real authentication in front before exposing the app to untrusted users.
+
 ## Repository layout
 
 ```
@@ -54,11 +58,12 @@ package.json            Root: npm workspace + scripts that drive both services
 backend/                Python service (FastAPI + LangGraph)
   app.py                ASGI entry point (uvicorn app:app)
   config.py             ALL configuration: static constants + validated env settings
+  workspace.py          User name → Chroma collection (crag_{slug})
   api/main.py           HTTP layer: /healthz, /api/health, /api/ingest, /api/query, API-key check
   graph/                state.py, nodes.py, graph.py (the CRAG state machine)
   ingest.py             PDF ingestion: hash, dedup, chunk, embed, store
   observability.py      Phoenix launch + LangChain auto-instrumentation
-  eval.py               Ragas evaluation (stub, PR #6)
+  eval.py               Ragas evaluation of one workspace (EVAL_USER); on-demand
   tests/                pytest suites (coverage gate: 95%)
   data/uploads/         Uploaded PDFs (contents git-ignored)
   pyproject.toml        pytest + coverage config
@@ -77,6 +82,7 @@ frontend/               Next.js service (UI + BFF)
   Dockerfile            Multi-stage standalone image (build context = repo root)
 docker-compose.yml      Production-style stack: only the BFF is exposed
   tests/                Vitest suites (coverage gate: 95%)
+HLD.md                         High-level design
 PRD-agentic-crag-pipeline.md   Product requirements
 issues/                        Per-PR implementation specs
 thoughts/                      Plans, PR notes, reviews
@@ -109,10 +115,12 @@ Configuration is deliberately split in two:
 | backend | `BACKEND_API_KEY` | empty | Shared secret; every `/api` call needs a matching `X-API-Key`. Required, 16+ chars, in production |
 | backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence |
 | backend | `UPLOAD_DIR` | `data/uploads` | Uploaded PDFs |
-| backend | `ENABLE_OBSERVABILITY` | `true` | Start Phoenix in-process |
-| backend | `PHOENIX_PORT` / `PHOENIX_TRACE_DIR` | `6006` / `./phoenix_traces` | Phoenix port and trace storage |
+| backend | `ENABLE_OBSERVABILITY` | `true` | Export traces to Phoenix (best-effort: logs a warning if unreachable) |
+| backend | `PHOENIX_PORT` | `6006` | Phoenix port, used for the default endpoint and public URL |
+| backend | `PHOENIX_COLLECTOR_ENDPOINT` | `http://localhost:{PHOENIX_PORT}/v1/traces` | OTLP endpoint of the Phoenix server |
 | backend | `PHOENIX_PUBLIC_URL` | `http://localhost:{PHOENIX_PORT}` | Link shown in the UI (set this behind a proxy or in Docker) |
 | backend | `LOG_LEVEL` | `INFO` | Python log level |
+| backend | `EVAL_USER` | empty | Workspace evaluated by `python eval.py` |
 | frontend | `NODE_ENV` | `development` | `production` enforces the API key |
 | frontend | `BACKEND_URL` | `http://localhost:8000` | Where the BFF reaches FastAPI (http/https URL, server-side only) |
 | frontend | `BACKEND_API_KEY` | empty | Sent as `X-API-Key`; must equal the backend's. Required in production |
@@ -123,11 +131,12 @@ Nothing in the frontend is `NEXT_PUBLIC_*`, so no backend detail reaches the bro
 ## Run
 
 ```bash
-npm run dev:backend      # FastAPI on :8000, also starts Phoenix on :6006
+npm run dev:backend      # FastAPI on :8000
 npm run dev:frontend     # Next.js on :3000
+# optional tracing: run a Phoenix server on :6006, e.g.  pip install arize-phoenix && phoenix serve
 ```
 
-Open http://localhost:3000. Upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. FastAPI's interactive docs are at http://localhost:8000/docs in development only.
+Open http://localhost:3000, enter a workspace name, upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. FastAPI's interactive docs are at http://localhost:8000/docs in development only.
 
 ### HTTP API
 
@@ -136,14 +145,15 @@ Browser-facing (BFF, `frontend/app/api/*`):
 | Endpoint | Description |
 |---|---|
 | `GET /api/health` | `{status, phoenixUrl}` |
-| `POST /api/ingest` | Multipart `files[]`: PDFs only, max 20 files of 25 MB. Returns `{ingested, skipped, failed}` |
-| `POST /api/query` | `{"query": "..."}`, 1–2000 chars. Returns `{answer, originalQuery, reformulatedQuery, iterations, chunks[]}`. Errors are `{error}` |
+| `POST /api/ingest` | Multipart `files[]` + `user`: PDFs only, max 20 files of 25 MB. Returns `{ingested, skipped, failed}` |
+| `POST /api/query` | `{"query": "...", "user": "..."}`, query 1–2000 chars, user 1–64 chars with a letter or digit. Returns `{answer, originalQuery, reformulatedQuery, iterations, chunks[]}`. Errors are `{error}` |
 
 Internal (FastAPI, `backend/api/main.py`): `GET /api/health`, `POST /api/ingest`, `POST /api/query` (all need `X-API-Key` when configured), plus the public `GET /healthz` liveness probe.
 
 ### Ingestion behaviour
 
-- Each file is hashed (SHA256 of raw bytes). Re-ingesting identical bytes is a no-op reported as `skipped`, even if renamed.
+- Each file is hashed (SHA256 of raw bytes). Re-ingesting identical bytes into the same workspace is a no-op reported as `skipped`, even if renamed.
+- Uploads are stored under `UPLOAD_DIR/crag_{slug}/`, so two users can upload the same filename.
 - Text is split with `RecursiveCharacterTextSplitter` (1000 characters, 200 overlap) page by page. Chunks carry `source`, `doc_hash` and `page` (0-based).
 - Corrupt, password-protected and scanned PDFs land in `failed` with a reason; the rest of the batch continues.
 
@@ -154,7 +164,7 @@ cp .env.example .env        # set OPENAI_API_KEY and BACKEND_API_KEY (16+ chars)
 docker compose up --build
 ```
 
-The compose stack exposes **only the frontend** on :3000 (Phoenix on `127.0.0.1:6006`). The backend is reachable solely on the internal network and only with the shared key. State (Chroma, traces, uploads) lives in the `crag_state` volume.
+The compose stack runs three services: `phoenix` (UI on `127.0.0.1:6006`), `backend` and `frontend` (:3000). Only the frontend and Phoenix are published; the backend is reachable solely on the internal network and only with the shared key. State lives in the `crag_state` (Chroma, uploads) and `phoenix_data` volumes.
 
 Hardening in place:
 
@@ -165,13 +175,14 @@ Hardening in place:
 
 Operational notes:
 
-- Run **one backend worker**. Phoenix runs in-process and the CRAG graph is built once; scale by running more containers behind a load balancer only after moving Phoenix out of process (set `ENABLE_OBSERVABILITY=false` and point instrumentation at a standalone collector).
+- Chroma is a local persistent store, so run **one backend container** (or move to a hosted vector DB before scaling out). Compiled graphs are cached per workspace in a bounded LRU.
+- The `arizephoenix/phoenix:latest` image tag is unpinned; pin a version for reproducible deploys.
 - Terminate TLS in front of the frontend (the HSTS header assumes HTTPS).
 - The Docker images have not been built in CI yet; see "Known limitations".
 
 ## Testing
 
-Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 96 tests, frontend 84). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
+Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 116 tests, frontend 102). `backend/eval.py` is excluded from the backend gate (see below). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
 
 ```bash
 npm test                  # backend (pytest + coverage) then frontend (vitest + coverage)
@@ -181,12 +192,14 @@ npm run typecheck         # tsc --noEmit
 npm run build             # next build
 ```
 
-- **Backend:** settings parsing and production validation, ingestion (dedup, chunking, errors, hash metadata), graph (grading, routing, `not_found`, `generate` filtering, 2-iteration cap, LLM timeouts, cached retriever), observability idempotency, and the API (auth, request ids, validation, upload limits and signature checks, error redaction, lifespan, docs gating).
-- **Frontend:** env validation and boot fail-fast, BFF route handlers (validation, limits, request ids, error redaction, no-backend short-circuits), the server-side backend client, logger, view mappers, security headers, static config contract, the error boundary, the browser client, and component behaviour including keyboard and screen-reader paths.
+- **Backend:** settings parsing and production validation, workspace naming, ingestion (per-collection dedup, chunking, errors, hash metadata), graph (per-user collections, lazy clients, grading, routing, `not_found`, `generate` filtering, 2-iteration cap, LLM timeouts, an end-to-end run through the compiled graph), observability (idempotent, best-effort), the `eval.py` workspace wiring, and the API (auth, request ids, validation, per-user uploads and graph cache, upload limits and signature checks, error redaction, lifespan, docs gating).
+- **Frontend:** env validation and boot fail-fast, BFF route handlers (validation, limits, request ids, error redaction, no-backend short-circuits), the server-side backend client, logger, view mappers, security headers, static config contract, the error boundary, the browser client, and component behaviour including the workspace gate, keyboard and screen-reader paths.
 
 ## Known limitations
 
-- **Docker images are unverified.** The Dockerfiles and compose file were validated (`docker compose config`, and the standalone output layout was checked), but the daemon was unavailable, so the images have not been built or run.
+- **Docker images are unverified.** The Dockerfiles and compose file were validated (`docker compose config`, and the standalone output layout was checked), but the daemon was unavailable, so the images have not been built or run, and the Phoenix image has not been started.
+- Identity is a name, not a login (see Workspaces).
+- `eval.py` is excluded from the coverage gate and its Ragas calls have not been run: it targets the Ragas 0.2 API (`SingleTurnSample`) while `requirements-eval.txt` is unpinned and the environment tested here had 0.1.
 - Grading calls run sequentially (5 LLM calls per attempt). Parallelising them needs context-propagating batching to keep Phoenix spans attached, so it was left out.
 - Only the latest reformulated query is kept in state, so the debug panel shows original → latest.
 - `GradeResult.score`/`reason` are not yet explicit Phoenix span attributes (PRD).
@@ -201,8 +214,8 @@ npm run build             # next build
 | 2 | `feat/pdf-ingestion` | PDF ingestion with dedup | Done |
 | 3 | `feat/crag-graph` | CRAG nodes, routing, assembly | Done |
 | 4 | `feat/observability` | Phoenix observability | Done |
-| 5 | `feat/fastapi-nextjs-ui` | FastAPI backend, Next.js BFF and UI, monorepo layout | Implemented (pending PR) |
-| 6 | `feat/ragas-eval` | Ragas evaluation and golden dataset | Planned |
+| 5 | `feat/fastapi-nextjs-ui` | FastAPI backend, Next.js BFF and UI, monorepo layout, hardening | This PR |
+| 6 | `feat/ragas-eval` | Ragas evaluation and golden dataset | Script on master; needs an end-to-end run |
 
 ## Out of scope
 

@@ -20,18 +20,19 @@ export async function getHealth(): Promise<HealthView> {
   return parse<HealthView>(await fetch(BFF_ROUTES.health, { cache: "no-store" }));
 }
 
-export async function ingestFiles(files: File[]): Promise<IngestResult> {
+export async function ingestFiles(files: File[], user: string): Promise<IngestResult> {
   const form = new FormData();
+  form.append("user", user);
   files.forEach((f) => form.append("files", f));
   return parse<IngestResult>(await fetch(BFF_ROUTES.ingest, { method: "POST", body: form }));
 }
 
-export async function runQuery(query: string): Promise<QueryView> {
+export async function runQuery(query: string, user: string): Promise<QueryView> {
   return parse<QueryView>(
     await fetch(BFF_ROUTES.query, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, user }),
     }),
   );
 }

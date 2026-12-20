@@ -5,7 +5,7 @@ import { errorMessage, ingestFiles } from "@/lib/client";
 import type { IngestResult } from "@/lib/types";
 import { StatusList } from "./StatusList";
 
-export function UploadSection() {
+export function UploadSection({ user }: { user: string }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -18,7 +18,7 @@ export function UploadSection() {
     setBusy(true);
     setError(null);
     try {
-      setResult(await ingestFiles(files));
+      setResult(await ingestFiles(files, user));
     } catch (err) {
       setError(errorMessage(err));
     } finally {

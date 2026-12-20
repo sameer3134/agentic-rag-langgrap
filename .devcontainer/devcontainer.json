@@ -1,0 +1,20 @@
+{
+  "name": "Agentic CRAG (FastAPI + Next.js)",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" }
+  },
+  "customizations": {
+    "codespaces": { "openFiles": ["README.md"] },
+    "vscode": {
+      "extensions": ["ms-python.python", "ms-python.vscode-pylance", "dbaeumer.vscode-eslint"]
+    }
+  },
+  "postCreateCommand": "npm install && pip install -r backend/requirements-dev.txt",
+  "forwardPorts": [3000, 8000, 6006],
+  "portsAttributes": {
+    "3000": { "label": "Frontend (BFF)", "onAutoForward": "openPreview" },
+    "8000": { "label": "Backend (internal)" },
+    "6006": { "label": "Phoenix" }
+  }
+}

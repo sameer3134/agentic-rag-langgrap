@@ -7,10 +7,13 @@ production, see config.validate_for_runtime).
 Endpoints:
     GET  /healthz      public liveness probe (no auth; for orchestrators)
     GET  /api/health   authenticated health + Phoenix URL
-    POST /api/ingest   multipart PDF upload -> IngestResult
-    POST /api/query    {"query": str} -> answer + debug trace
+    POST /api/ingest   multipart PDFs + `user` -> IngestResult
+    POST /api/query    {"query": str, "user": str} -> answer + debug trace
 
-Run:  uvicorn app:app --port 8000   (single worker: Phoenix runs in-process)
+Each user name maps to its own Chroma collection (see workspace.py): documents
+are isolated by namespace, not by authentication.
+
+Run:  uvicorn app:app --port 8000
 """
 from __future__ import annotations
 
@@ -18,38 +21,50 @@ import hmac
 import logging
 import os
 import re
+import threading
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from config import (
     MAX_FILENAME_LENGTH,
+    MAX_GRAPH_CACHE,
     MAX_QUERY_LENGTH,
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_FILES,
+    MAX_USER_NAME_LENGTH,
     get_settings,
     validate_for_runtime,
 )
 from graph.graph import build_graph
 from ingest import ingest_pdfs
+from workspace import InvalidUserName, collection_name_for, normalize_user_name
 
 logger = logging.getLogger("crag.api")
 
-_graph: Any = None
+_graphs: "OrderedDict[str, Any]" = OrderedDict()  # collection -> compiled graph (LRU)
+_graphs_lock = threading.Lock()
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _CHUNK = 1024 * 1024
 
 
-def get_graph() -> Any:
-    """Compile the CRAG graph once and reuse it."""
-    global _graph
-    if _graph is None:
-        _graph = build_graph()
-    return _graph
+def get_graph(collection_name: str) -> Any:
+    """Compiled CRAG graph for one workspace, cached (bounded LRU) and shared across requests."""
+    with _graphs_lock:
+        graph = _graphs.get(collection_name)
+        if graph is None:
+            graph = build_graph(collection_name)
+            _graphs[collection_name] = graph
+            while len(_graphs) > MAX_GRAPH_CACHE:
+                _graphs.popitem(last=False)
+        else:
+            _graphs.move_to_end(collection_name)
+        return graph
 
 
 @asynccontextmanager
@@ -65,7 +80,6 @@ async def lifespan(_: FastAPI):
         from observability import setup_observability
 
         setup_observability()
-    get_graph()
     logger.info("backend ready (env=%s)", settings.environment)
     yield
 
@@ -104,6 +118,7 @@ async def request_id_middleware(request: Request, call_next):
 # --------------------------------------------------------------------------- #
 class QueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=MAX_QUERY_LENGTH)
+    user: str = Field(min_length=1, max_length=MAX_USER_NAME_LENGTH)
 
 
 class IngestResponse(BaseModel):
@@ -179,12 +194,16 @@ def health() -> dict:
 
 
 @api.post("/ingest", response_model=IngestResponse)
-def ingest(files: list[UploadFile] = File(...)) -> IngestResponse:
-    """Persist uploaded PDFs to the upload dir, then ingest them."""
+def ingest(files: list[UploadFile] = File(...), user: str = Form(...)) -> IngestResponse:
+    """Persist the user's uploaded PDFs, then ingest them into their workspace."""
+    try:
+        collection = collection_name_for(user)
+    except InvalidUserName as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(status_code=400, detail=f"at most {MAX_UPLOAD_FILES} files per request")
 
-    upload_dir = get_settings().upload_dir
+    upload_dir = get_settings().upload_dir / collection  # per-user dir: same filenames can't collide
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     saved: list[Path] = []
@@ -202,7 +221,7 @@ def ingest(files: list[UploadFile] = File(...)) -> IngestResponse:
             continue
         saved.append(upload_dir / name)
 
-    result = ingest_pdfs(saved) if saved else None
+    result = ingest_pdfs(saved, collection) if saved else None
     return IngestResponse(
         ingested=result.ingested if result else [],
         skipped=result.skipped if result else [],
@@ -216,9 +235,14 @@ def query(body: QueryRequest, request: Request) -> QueryResponse:
     text = body.query.strip()
     if not text:
         raise HTTPException(status_code=422, detail="query must not be blank")
+    try:
+        user = normalize_user_name(body.user)
+        collection = collection_name_for(user)
+    except InvalidUserName as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
-        state = get_graph().invoke(
+        state = get_graph(collection).invoke(
             {
                 "query": text,
                 "reformulated_query": None,
@@ -226,6 +250,7 @@ def query(body: QueryRequest, request: Request) -> QueryResponse:
                 "grade_results": [],
                 "final_answer": None,
                 "iteration_count": 0,
+                "user_id": user,
             }
         )
     except Exception as exc:

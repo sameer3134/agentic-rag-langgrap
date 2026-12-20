@@ -5,7 +5,7 @@ import { errorMessage, runQuery } from "@/lib/client";
 import type { QueryView } from "@/lib/types";
 import { DebugPanel } from "./DebugPanel";
 
-export function QuerySection() {
+export function QuerySection({ user }: { user: string }) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<QueryView | null>(null);
@@ -18,7 +18,7 @@ export function QuerySection() {
     setError(null);
     setResult(null);
     try {
-      setResult(await runQuery(question));
+      setResult(await runQuery(question, user));
     } catch (err) {
       setError(errorMessage(err));
     } finally {

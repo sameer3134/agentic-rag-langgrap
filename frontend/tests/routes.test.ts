@@ -26,10 +26,13 @@ const jsonRequest = (body: unknown, raw = false) =>
     body: raw ? (body as string) : JSON.stringify(body),
   });
 
+const asUser = (body: Record<string, unknown>) => ({ user: "Alice B", ...body });
+
 const pdf = (name = "a.pdf", size = 4) => new File([new Uint8Array(size)], name, { type: "application/pdf" });
 
-function uploadRequest(files: File[]) {
+function uploadRequest(files: File[], user: string | null = "Alice B") {
   const form = new FormData();
+  if (user !== null) form.append("user", user);
   files.forEach((f) => form.append("files", f));
   return new Request("http://bff/api/ingest", { method: "POST", body: form });
 }
@@ -63,11 +66,11 @@ describe("POST /api/query", () => {
 
   it("validates, forwards the trimmed query and returns the view model", async () => {
     const fetchFn = stubBackend(Response.json(backendBody));
-    const res = await query(jsonRequest({ query: "  what?  " }));
+    const res = await query(jsonRequest(asUser({ query: "  what?  " })));
     const body = await res.json();
 
     const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toEqual({ query: "what?" });
+    expect(JSON.parse(init.body as string)).toEqual({ query: "what?", user: "Alice B" });
     expect(body.answer).toBe("42");
     expect(body.chunks[0]).toMatchObject({ pageLabel: "p.1", passed: true });
   });
@@ -85,16 +88,29 @@ describe("POST /api/query", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["missing", undefined],
+    ["blank", "   "],
+    ["no letters or digits", "!!!"],
+    ["too long", "x".repeat(LIMITS.maxUserNameLength + 1)],
+    ["not a string", 7],
+  ])("rejects a %s workspace name with 400", async (_name, user) => {
+    const fetchFn = stubBackend(Response.json({}));
+    const res = await query(jsonRequest({ query: "q", user }));
+    expect(res.status).toBe(400);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it("rejects over-long questions", async () => {
     const fetchFn = stubBackend(Response.json({}));
-    const res = await query(jsonRequest({ query: "x".repeat(LIMITS.maxQueryLength + 1) }));
+    const res = await query(jsonRequest(asUser({ query: "x".repeat(LIMITS.maxQueryLength + 1) })));
     expect(res.status).toBe(400);
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it("surfaces backend failures without leaking internals", async () => {
     stubBackend(Response.json({ detail: "openai down" }, { status: 500 }));
-    const res = await query(jsonRequest({ query: "q" }));
+    const res = await query(jsonRequest(asUser({ query: "q" })));
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ error: "openai down" });
   });
@@ -108,6 +124,14 @@ describe("POST /api/ingest", () => {
     expect(await res.json()).toEqual({ ingested: ["a.pdf"], skipped: ["b.pdf"], failed: [] });
     const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
     expect((init.body as FormData).getAll("files")).toHaveLength(2);
+    expect((init.body as FormData).get("user")).toBe("Alice B");
+  });
+
+  it("requires a valid workspace name and never reaches the backend without one", async () => {
+    const fetchFn = stubBackend(Response.json({}));
+    expect((await ingest(uploadRequest([pdf()], null))).status).toBe(400);
+    expect((await ingest(uploadRequest([pdf()], "!!!"))).status).toBe(400);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it("rejects non-PDFs and oversize files locally, forwarding only valid ones", async () => {
@@ -180,7 +204,7 @@ describe("BFF cross-cutting behaviour", () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("BACKEND_API_KEY", "");
     stubBackend(Response.json({}));
-    const res = await query(jsonRequest({ query: "q" }));
+    const res = await query(jsonRequest(asUser({ query: "q" })));
 
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: "Unexpected server error." });

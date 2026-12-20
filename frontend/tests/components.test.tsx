@@ -1,12 +1,15 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DebugPanel } from "@/components/DebugPanel";
 import { QuerySection } from "@/components/QuerySection";
 import { StatusList } from "@/components/StatusList";
 import { UploadSection } from "@/components/UploadSection";
+import { UserGate } from "@/components/UserGate";
 import Home from "@/app/page";
 import type { QueryView } from "@/lib/types";
+
+beforeEach(() => window.localStorage.clear());
 
 const view: QueryView = {
   answer: "The answer is 42.",
@@ -70,7 +73,7 @@ describe("UploadSection", () => {
     const fn = stubFetch(() =>
       Response.json({ ingested: ["a.pdf"], skipped: ["b.pdf"], failed: ["c.pdf: bad"] }),
     );
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     await userEvent.upload(screen.getByTestId("file-input"), pdf);
 
     expect(await screen.findByText("a.pdf")).toBeInTheDocument();
@@ -80,7 +83,7 @@ describe("UploadSection", () => {
   });
 
   it("is keyboard accessible: Enter and Space open the picker", async () => {
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     const clicked = vi.fn();
     screen.getByTestId("file-input").addEventListener("click", clicked);
     const zone = screen.getByRole("button", { name: /Upload PDFs/ });
@@ -94,13 +97,13 @@ describe("UploadSection", () => {
 
   it("announces upload errors with role=alert", async () => {
     stubFetch(() => Response.json({ error: "Upload is too large." }, { status: 413 }));
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     await userEvent.upload(screen.getByTestId("file-input"), pdf);
     expect(await screen.findByRole("alert")).toHaveTextContent("Upload is too large.");
   });
 
   it("opens the file picker when the drop zone is clicked", async () => {
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     const clicked = vi.fn();
     screen.getByTestId("file-input").addEventListener("click", clicked);
     await userEvent.click(screen.getByTestId("dropzone"));
@@ -109,7 +112,7 @@ describe("UploadSection", () => {
 
   it("highlights while dragging and uploads dropped files", async () => {
     stubFetch(() => Response.json({ ingested: ["a.pdf"], skipped: [], failed: [] }));
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     const zone = screen.getByTestId("dropzone");
 
     fireEvent.dragOver(zone);
@@ -125,7 +128,7 @@ describe("UploadSection", () => {
 
   it("ignores an empty drop", () => {
     const fn = stubFetch(() => Response.json({}));
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     fireEvent.drop(screen.getByTestId("dropzone"), { dataTransfer: { files: [] } });
     expect(fn).not.toHaveBeenCalled();
   });
@@ -138,7 +141,7 @@ describe("UploadSection", () => {
           release = () => resolve(Response.json({ error: "Can't reach the backend service." }, { status: 502 }));
         }),
     );
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     await userEvent.upload(screen.getByTestId("file-input"), pdf);
 
     expect(screen.getByTestId("dropzone")).toHaveTextContent("Ingesting…");
@@ -149,7 +152,7 @@ describe("UploadSection", () => {
 
   it("does nothing when the file input fires with no selection", () => {
     const fn = stubFetch(() => Response.json({}));
-    render(<UploadSection />);
+    render(<UploadSection user="Alice" />);
     fireEvent.change(screen.getByTestId("file-input"), { target: { files: null } });
     expect(fn).not.toHaveBeenCalled();
   });
@@ -157,7 +160,7 @@ describe("UploadSection", () => {
 
 describe("QuerySection", () => {
   it("disables Ask until there is text", async () => {
-    render(<QuerySection />);
+    render(<QuerySection user="Alice" />);
     const button = screen.getByRole("button", { name: "Ask" });
     expect(button).toBeDisabled();
     await userEvent.type(screen.getByLabelText("Question"), "hi");
@@ -169,7 +172,7 @@ describe("QuerySection", () => {
     const fn = stubFetch(
       () => new Promise<Response>((resolve) => (release = () => resolve(Response.json(view)))),
     );
-    render(<QuerySection />);
+    render(<QuerySection user="Alice" />);
     await userEvent.type(screen.getByLabelText("Question"), "what?");
     await userEvent.click(screen.getByRole("button", { name: "Ask" }));
 
@@ -180,7 +183,7 @@ describe("QuerySection", () => {
     const details = screen.getByText("Debug / Trace").closest("details")!;
     expect(answer.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(details).not.toHaveAttribute("open");
-    expect(JSON.parse((fn.mock.calls[0][1] as RequestInit).body as string)).toEqual({ query: "what?" });
+    expect(JSON.parse((fn.mock.calls[0][1] as RequestInit).body as string)).toEqual({ query: "what?", user: "Alice" });
   });
 
   it("shows duplicate filenames without key collisions", () => {
@@ -190,7 +193,7 @@ describe("QuerySection", () => {
 
   it("shows the error and clears the previous result on failure", async () => {
     const fn = stubFetch(() => Response.json(view));
-    render(<QuerySection />);
+    render(<QuerySection user="Alice" />);
     await userEvent.type(screen.getByLabelText("Question"), "q");
     await userEvent.click(screen.getByRole("button", { name: "Ask" }));
     await screen.findByText("The answer is 42.");
@@ -204,7 +207,7 @@ describe("QuerySection", () => {
 
   it("does not submit a blank question or while already loading", async () => {
     const fn = stubFetch(() => new Promise<Response>(() => {}));
-    render(<QuerySection />);
+    render(<QuerySection user="Alice" />);
     const input = screen.getByLabelText("Question");
 
     await userEvent.type(input, "   {enter}");
@@ -219,8 +222,62 @@ describe("QuerySection", () => {
 });
 
 describe("Home page", () => {
+  const healthy = () => stubFetch(() => Response.json({ status: "ok", phoenixUrl: "http://localhost:6006" }));
+
+  it("asks for a name first, then opens the workspace and remembers it", async () => {
+    window.localStorage.clear();
+    healthy();
+    render(<Home />);
+
+    expect(await screen.findByLabelText("Your name")).toBeInTheDocument();
+    expect(screen.queryByText("1. Upload PDFs")).not.toBeInTheDocument();
+
+    await userEvent.type(screen.getByLabelText("Your name"), "  Alice B ");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+
+    expect(await screen.findByText("1. Upload PDFs")).toBeInTheDocument();
+    expect(screen.getByText("Alice B")).toBeInTheDocument();
+    expect(window.localStorage.getItem("crag.user")).toBe("Alice B");
+  });
+
+  it("restores the workspace from storage on reload and can switch user", async () => {
+    window.localStorage.setItem("crag.user", "Bob");
+    healthy();
+    render(<Home />);
+
+    expect(await screen.findByText("Bob")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Your name")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Switch user" }));
+    expect(await screen.findByLabelText("Your name")).toBeInTheDocument();
+    expect(window.localStorage.getItem("crag.user")).toBeNull();
+  });
+
+  it("sends the workspace name with uploads and questions", async () => {
+    window.localStorage.setItem("crag.user", "Carol");
+    const fn = stubFetch((url) =>
+      url === "/api/health"
+        ? Response.json({ status: "ok", phoenixUrl: "http://x" })
+        : Response.json(url === "/api/ingest" ? { ingested: ["a.pdf"], skipped: [], failed: [] } : view),
+    );
+    render(<Home />);
+    await screen.findByText("Carol");
+
+    await userEvent.upload(screen.getByTestId("file-input"), new File(["x"], "a.pdf", { type: "application/pdf" }));
+    await screen.findByText("a.pdf");
+    await userEvent.type(screen.getByLabelText("Question"), "what?");
+    await userEvent.click(screen.getByRole("button", { name: "Ask" }));
+    await screen.findByText("The answer is 42.");
+
+    const ingestCall = fn.mock.calls.find((c) => c[0] === "/api/ingest")!;
+    expect(((ingestCall[1] as RequestInit).body as FormData).get("user")).toBe("Carol");
+    const queryCall = fn.mock.calls.find((c) => c[0] === "/api/query")!;
+    expect(JSON.parse((queryCall[1] as RequestInit).body as string).user).toBe("Carol");
+  });
+
   it("links to Phoenix when the backend is healthy", async () => {
-    stubFetch(() => Response.json({ status: "ok", phoenixUrl: "http://localhost:6006" }));
+    window.localStorage.setItem("crag.user", "Bob");
+    healthy();
     render(<Home />);
     const link = await screen.findByRole("link", { name: /Phoenix traces/ });
     expect(link).toHaveAttribute("href", "http://localhost:6006");
@@ -228,9 +285,34 @@ describe("Home page", () => {
   });
 
   it("shows an offline banner when the BFF health check fails", async () => {
+    window.localStorage.setItem("crag.user", "Bob");
     stubFetch(() => Response.json({ error: "Can't reach the backend service." }, { status: 502 }));
     render(<Home />);
     await waitFor(() => expect(screen.getByText(/Can't reach the backend/)).toBeInTheDocument());
     expect(screen.queryByRole("link", { name: /Phoenix/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("UserGate", () => {
+  it("validates the name before submitting", async () => {
+    const onSubmit = vi.fn();
+    render(<UserGate onSubmit={onSubmit} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a name");
+
+    await userEvent.type(screen.getByLabelText("Your name"), "!!!");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument(); // typing clears the error
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("letter or digit");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("submits the trimmed name", async () => {
+    const onSubmit = vi.fn();
+    render(<UserGate onSubmit={onSubmit} />);
+    await userEvent.type(screen.getByLabelText("Your name"), "  Alice ");
+    await userEvent.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledWith("Alice");
   });
 });

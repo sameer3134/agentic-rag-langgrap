@@ -11,12 +11,14 @@ A monorepo with two services: a FastAPI backend (`backend/`, entry `backend/app.
 
 ## Resolved decisions
 
+**Workspaces:** every request carries a `user` name (JSON field for `/api/query`, form field for `/api/ingest`; 1–64 chars with at least one ASCII letter or digit). The backend maps it to the Chroma collection `crag_{slug}` (`backend/workspace.py`) and stores uploads under `UPLOAD_DIR/crag_{slug}/`. The UI asks for the name once (kept in `localStorage`) with a Switch user action. This is namespace isolation, not authentication.
+
 **Startup (FastAPI lifespan):** `setup_observability()` once, then compile the graph once via `build_graph()` and reuse it.
 
 **Endpoints** (sync `def`, so blocking LangChain calls run in the threadpool):
 - `GET /api/health` returns `{status, phoenix_url}`.
 - `POST /api/ingest`: multipart `files[]`. Save each to `data/uploads/{basename}` (only `.pdf`, path components stripped), call `ingest_pdfs`, return `{ingested, skipped, failed}`. Non-PDFs are added to `failed`.
-- `POST /api/query`: `{"query": str}`, blank rejected with 422. Invokes the graph with the standard initial state. Returns `{final_answer, original_query, reformulated_query, iteration_count, documents[]}` where each document has `source, page, content, score, relevant, reason`. Graph exceptions return 500 with the message.
+- `POST /api/query`: `{"query": str}`, blank rejected with 422. Invokes the user's cached graph with the standard initial state plus `user_id`. Returns `{final_answer, original_query, reformulated_query, iteration_count, documents[]}` where each document has `source, page, content, score, relevant, reason`. Graph exceptions return 500 with the message.
 
 **BFF (Next.js route handlers):** `GET /api/health`, `POST /api/ingest`, `POST /api/query`. They validate input (question 1–2000 chars; ≤20 PDFs of ≤25 MB), call FastAPI with `BACKEND_URL` and `X-API-Key` (server-side env only), return camelCase view models, and map failures to `{error}` (400/422 pass-through, 502 unreachable or backend fault, 504 timeout).
 

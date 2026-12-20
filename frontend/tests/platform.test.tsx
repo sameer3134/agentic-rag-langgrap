@@ -53,6 +53,7 @@ describe("static config", () => {
     expect(PASS_THRESHOLD).toBe(0.7);
     expect(LIMITS).toEqual({
       maxQueryLength: 2_000,
+      maxUserNameLength: 64,
       maxFiles: 20,
       maxFileBytes: 25 * 1024 * 1024,
       maxRequestBytes: 100 * 1024 * 1024,

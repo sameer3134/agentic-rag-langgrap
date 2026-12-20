@@ -4,6 +4,8 @@ No OPENAI_API_KEY needed: Chroma, embeddings and chat models are replaced by fak
 """
 from __future__ import annotations
 
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -247,6 +249,54 @@ def test_chat_models_are_bounded_by_timeout_and_retries():
         timeout=config.LLM_TIMEOUT_SECONDS, max_retries=config.LLM_MAX_RETRIES,
     )
     assert result is chat.return_value
+
+
+def _fake_module(name: str, **attrs):
+    """A fake module for sys.modules, standing in for an optional package
+    (langchain-groq / langchain-huggingface) that isn't installed in tests."""
+    mod = types.ModuleType(name)
+    mod.__dict__.update(attrs)
+    return mod
+
+
+class TestGroqProvider:
+    """LLM_PROVIDER=groq swaps chat models and embeddings; default stays on OpenAI.
+
+    langchain-groq / langchain-huggingface are optional (requirements-groq.txt,
+    not installed here), so fakes are injected via sys.modules rather than
+    patching the real import path.
+    """
+
+    def test_chat_maps_openai_model_name_to_groq_equivalent(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        chat = MagicMock()
+        monkeypatch.setitem(sys.modules, "langchain_groq", _fake_module("langchain_groq", ChatGroq=chat))
+
+        result = nodes_mod._chat(config.GENERATOR_MODEL, 0.1)
+
+        chat.assert_called_once_with(
+            model=config.GROQ_MODEL_MAP[config.GENERATOR_MODEL], temperature=0.1,
+            timeout=config.LLM_TIMEOUT_SECONDS, max_retries=config.LLM_MAX_RETRIES,
+        )
+        assert result is chat.return_value
+
+    def test_vectorstore_uses_local_embeddings_when_groq(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        store = MagicMock(name="store")
+        chroma_cls = MagicMock(return_value=store)
+        hf_embeddings = MagicMock()
+        monkeypatch.setattr("langchain_chroma.Chroma", chroma_cls)
+        monkeypatch.setitem(
+            sys.modules,
+            "langchain_huggingface",
+            _fake_module("langchain_huggingface", HuggingFaceEmbeddings=hf_embeddings),
+        )
+
+        nodes = make_nodes("crag_t")
+        nodes["retrieve"](make_state())
+
+        hf_embeddings.assert_called_once_with(model_name=config.LOCAL_EMBEDDING_MODEL)
+        assert chroma_cls.call_args.kwargs["embedding_function"] is hf_embeddings.return_value
 
 
 # --------------------------------------------------------------------------- #

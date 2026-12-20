@@ -47,6 +47,16 @@ The repo is one package with two services: a **FastAPI backend** that owns the p
 
 Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generate`; none pass and `iteration_count < 2` → `reformulate_query`; otherwise → `not_found`. There is no web-search fallback.
 
+### Free LLM provider
+
+`LLM_PROVIDER=openai` (default) is the table above and needs `OPENAI_API_KEY`. Set `LLM_PROVIDER=groq` instead to run without an OpenAI key or any paid account:
+
+- **Chat** (grading, reformulation, generation) runs on [Groq](https://console.groq.com)'s free tier: `llama-3.1-8b-instant` in place of `gpt-4o-mini`, `llama-3.3-70b-versatile` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of `OPENAI_API_KEY`.
+- **Embeddings** run locally via `sentence-transformers/all-MiniLM-L6-v2` — Groq has no embeddings API, and this needs no key or network call after the model is first downloaded.
+- Install the extra dependencies first: `pip install -r backend/requirements-groq.txt`. This pulls in a CPU build of PyTorch (~1 GB download) and uses real memory at runtime — don't enable it on a small instance (e.g. Render's free 512 MB plan) without checking it fits.
+- A Chroma collection's vectors are tied to the embedding model that created them. **Don't switch `LLM_PROVIDER` on a workspace that already has ingested documents** — re-ingest them, or similarity search returns nonsense.
+- Answer quality is lower than `gpt-4o`/`gpt-4o-mini`: this is for getting the pipeline running end to end at zero cost, not a drop-in replacement.
+
 ### Workspaces (per-user isolation)
 
 The UI asks for a name on first visit (remembered in the browser). Each name maps to its own Chroma collection (`Alice B.` → `crag_alice_b`), so one user's PDFs are never retrieved for another. **This is isolation by namespace, not authentication**: anyone who knows a name can open that workspace, and names that slug alike share one. Put real authentication in front before exposing the app to untrusted users.
@@ -101,6 +111,8 @@ cp backend/.env.example backend/.env       # set OPENAI_API_KEY
 cp frontend/.env.example frontend/.env.local   # NODE_ENV, BACKEND_URL, BACKEND_API_KEY
 ```
 
+No OpenAI account? Run on [Groq's free tier](#free-llm-provider) instead: `pip install -r backend/requirements-groq.txt` on top of the above, then set `LLM_PROVIDER=groq` and `GROQ_API_KEY` in `backend/.env` instead of `OPENAI_API_KEY`.
+
 ### Configuration
 
 Configuration is deliberately split in two:
@@ -111,7 +123,9 @@ Configuration is deliberately split in two:
 | Service | Variable | Default | Purpose |
 |---|---|---|---|
 | backend | `APP_ENV` | `development` | `production` enforces secrets and disables `/docs` |
-| backend | `OPENAI_API_KEY` | none | Embeddings, grader, generator (required in production) |
+| backend | `LLM_PROVIDER` | `openai` | `openai` or `groq` — see [Free LLM provider](#free-llm-provider) |
+| backend | `OPENAI_API_KEY` | none | Embeddings, grader, generator. Required in production when `LLM_PROVIDER=openai` |
+| backend | `GROQ_API_KEY` | none | Grader, generator. Required in production when `LLM_PROVIDER=groq` |
 | backend | `BACKEND_API_KEY` | empty | Shared secret; every `/api` call needs a matching `X-API-Key`. Required, 16+ chars, in production |
 | backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence |
 | backend | `UPLOAD_DIR` | `data/uploads` | Uploaded PDFs |
@@ -165,6 +179,8 @@ docker compose up --build
 ```
 
 The compose stack runs three services: `phoenix` (UI on `127.0.0.1:6006`), `backend` and `frontend` (:3000). Only the frontend and Phoenix are published; the backend is reachable solely on the internal network and only with the shared key. State lives in the `crag_state` (Chroma, uploads) and `phoenix_data` volumes.
+
+`backend/Dockerfile` only installs `requirements.txt` (OpenAI). Using [`LLM_PROVIDER=groq`](#free-llm-provider) in Docker needs `RUN pip install -r requirements-groq.txt` added there too — it isn't on by default because it adds a ~1 GB CPU-torch install to the image.
 
 Hardening in place:
 

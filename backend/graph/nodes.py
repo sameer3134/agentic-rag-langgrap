@@ -10,8 +10,10 @@ from config import (
     GENERATOR_MODEL,
     GRADE_THRESHOLD,
     GRADER_MODEL,
+    GROQ_MODEL_MAP,
     LLM_MAX_RETRIES,
     LLM_TIMEOUT_SECONDS,
+    LOCAL_EMBEDDING_MODEL,
     MAX_ITERATIONS,
     RETRIEVAL_TOP_K,
     get_settings,
@@ -25,7 +27,22 @@ class _DocGrade(BaseModel):
 
 
 def _chat(model: str, temperature: float) -> Any:
-    """Chat model with bounded latency: a hung OpenAI call must not hang a request."""
+    """Chat model with bounded latency: a hung call must not hang a request.
+
+    `model` is always one of the OpenAI model constants (GRADER_MODEL /
+    GENERATOR_MODEL). When LLM_PROVIDER=groq it is mapped to the matching
+    Groq model via GROQ_MODEL_MAP instead.
+    """
+    if get_settings().llm_provider == "groq":
+        from langchain_groq import ChatGroq
+
+        return ChatGroq(
+            model=GROQ_MODEL_MAP[model],
+            temperature=temperature,
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=LLM_MAX_RETRIES,
+        )
+
     from langchain_openai import ChatOpenAI
 
     return ChatOpenAI(
@@ -55,10 +72,19 @@ def make_nodes(collection_name: str) -> dict[str, Any]:
         nonlocal _vectorstore
         if _vectorstore is None:
             from langchain_chroma import Chroma
-            from langchain_openai import OpenAIEmbeddings
+
+            # Must match ingest.py's _get_vectorstore(): a query embedded with
+            # a different model/provider than its stored chunks is meaningless.
+            if get_settings().llm_provider == "groq":
+                from langchain_huggingface import HuggingFaceEmbeddings
+                embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
+            else:
+                from langchain_openai import OpenAIEmbeddings
+                embedding_function = OpenAIEmbeddings(model=EMBEDDING_MODEL)
+
             _vectorstore = Chroma(
                 collection_name=collection_name,
-                embedding_function=OpenAIEmbeddings(model=EMBEDDING_MODEL),
+                embedding_function=embedding_function,
                 persist_directory=persist_dir,
             )
         return _vectorstore

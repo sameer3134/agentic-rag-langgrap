@@ -57,7 +57,7 @@ Don't change these without updating the PRD and tests:
 - **Routing:** `route_after_grading` is pure (no I/O, no LLM). Keep it that way so it stays unit-testable.
 - **State:** `CRAGState` and `GradeResult` are `TypedDict`s. Nodes return **partial dicts** and never mutate the input state. `query` is never overwritten. Reformulations go in `reformulated_query`.
 - **Active query:** nodes use `state.get("reformulated_query") or state["query"]`.
-- **Models:** `gpt-4o-mini` for grading and reformulation, `gpt-4o` for generation, `text-embedding-3-small` for embeddings.
+- **Models:** `gpt-4o-mini` for grading and reformulation, `gpt-4o` for generation, `text-embedding-3-small` for embeddings. This is the default (`LLM_PROVIDER=openai`). `LLM_PROVIDER=groq` is a free alternative: it swaps chat models for Groq's hosted equivalents (`GROQ_MODEL_MAP` in `backend/config.py`) and swaps embeddings for a local `sentence-transformers` model (`LOCAL_EMBEDDING_MODEL`), since Groq has no embeddings API — no OpenAI key needed in that mode. See README "Free LLM provider". `backend/graph/nodes.py`'s `_vs()` and `backend/ingest.py`'s `_get_vectorstore()` must pick the same embedding function for the same provider, or a workspace's stored vectors become incomparable with new queries.
 - **`generate`** pairs `retrieved_docs` with `grade_results` by index (`zip`). Keep the two lists aligned.
 - **`not_found`** refusal format is fixed: `I couldn't find relevant information in your documents. (Best relevance score: {score:.2f} — reason: '{reason}')` (just the first sentence when nothing was graded). Tests assert this string.
 - **No web-search fallback.** The corpus is closed.

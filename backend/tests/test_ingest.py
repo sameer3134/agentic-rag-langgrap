@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import sys
+import types
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 import ingest
-from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL
+from config import CHUNK_OVERLAP, CHUNK_SIZE, EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL
 
 
 def _build_pdf(text: str) -> bytes:
@@ -196,3 +198,17 @@ class TestHelpers:
         assert chroma.call_args.kwargs["collection_name"] == "crag_alice"
         assert chroma.call_args.kwargs["persist_directory"] == str(tmp_path / "db")
         assert result is chroma.return_value
+
+    def test_get_vectorstore_uses_local_embeddings_when_llm_provider_is_groq(self, monkeypatch):
+        # langchain-huggingface is optional (requirements-groq.txt, not installed
+        # here), so inject a fake module instead of patching the real import path.
+        monkeypatch.setenv("LLM_PROVIDER", "groq")
+        hf_embeddings = MagicMock()
+        fake_module = types.ModuleType("langchain_huggingface")
+        fake_module.HuggingFaceEmbeddings = hf_embeddings
+        monkeypatch.setitem(sys.modules, "langchain_huggingface", fake_module)
+        with patch.object(ingest, "Chroma") as chroma:
+            ingest._get_vectorstore("crag_alice")
+
+        hf_embeddings.assert_called_once_with(model_name=LOCAL_EMBEDDING_MODEL)
+        assert chroma.call_args.kwargs["embedding_function"] is hf_embeddings.return_value

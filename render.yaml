@@ -4,8 +4,8 @@
 #   * No persistent disk: Chroma data and uploads are lost on every restart,
 #     redeploy and idle spin-down. Users must re-upload their PDFs.
 #   * Instances spin down after ~15 min idle; the first request takes ~50 s.
-#   * Tracing goes to Phoenix Cloud (free hosted Phoenix, app.phoenix.arize.com)
-#     because self-hosted Phoenix needs a disk. Traces survive restarts there.
+#   * Tracing is off: Phoenix Cloud was retired and self-hosted Phoenix needs a
+#     disk and more than 512 MB. Tracing works locally via docker compose.
 #   * 512 MB RAM per service.
 # For durable data, move the backend to a paid plan and attach a disk at
 # /app/state.
@@ -22,15 +22,8 @@ services:
         value: "8000"
       - key: APP_ENV
         value: production
-      # Phoenix Cloud: create a free space at https://app.phoenix.arize.com, then
-      # Settings -> API keys. The endpoint looks like
-      # https://app.phoenix.arize.com/s/<space>/v1/traces
-      - key: PHOENIX_COLLECTOR_ENDPOINT
-        sync: false
-      - key: PHOENIX_API_KEY
-        sync: false
-      - key: PHOENIX_PUBLIC_URL # the space URL; target of the UI's "Phoenix traces" link
-        sync: false
+      - key: ENABLE_OBSERVABILITY
+        value: "false"
       - key: OPENAI_API_KEY
         sync: false # enter in the Render dashboard
       - key: BACKEND_API_KEY

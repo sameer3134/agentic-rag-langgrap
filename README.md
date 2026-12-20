@@ -183,7 +183,32 @@ Operational notes:
 
 ### Free deploy on Render
 
-`render.yaml` is a Blueprint that deploys the frontend and backend on Render's free plan: New → Blueprint → select this repo, then enter `OPENAI_API_KEY` on the backend, the backend's public URL as `BACKEND_URL` (frontend) (the generated `BACKEND_API_KEY` is shared with the frontend automatically). Free-tier limits: **no persistent disk** (Chroma data and uploads are lost on restart, redeploy and idle spin-down), ~50 s cold starts and 512 MB RAM. Phoenix runs as a third free service (`crag-phoenix`, pinned image) with ephemeral storage, so traces are lost on restart or idle spin-down. After the first deploy, set the backend's `PHOENIX_COLLECTOR_ENDPOINT` (`https://<phoenix host>/v1/traces`) and `PHOENIX_PUBLIC_URL`. **Its UI is public with auth disabled and traces contain questions and document excerpts**, so treat it as a demo setup. Use a paid plan with a disk at `/app/state` for anything durable. Vercel and Netlify cannot host the backend (no persistent disk) and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
+`render.yaml` is a Blueprint that deploys three services on Render's free plan.
+
+| Service | URL | Purpose |
+|---|---|---|
+| `crag-frontend` | https://crag-frontend.onrender.com | The UI and the BFF. This is the only URL users need. |
+| `crag-backend` | https://crag-backend-n060.onrender.com | FastAPI + LangGraph. Every `/api` call needs the shared `X-API-Key`, and `/docs` is off. |
+| `crag-phoenix` | https://crag-phoenix.onrender.com | Phoenix trace UI (pinned image `arizephoenix/phoenix:version-23.2.0`). The "Phoenix traces" link in the app opens it. |
+
+The backend URL has a random suffix because Render adds one when the plain name is taken. Yours may differ, so read it from the service page.
+
+**Deploy steps**
+
+1. Render dashboard → New → Blueprint → select this repo and branch.
+2. Enter `OPENAI_API_KEY` on the backend and the backend's public URL as `BACKEND_URL` on the frontend. The generated `BACKEND_API_KEY` is shared with the frontend automatically.
+3. After the first deploy, open the backend's Environment settings and add `PHOENIX_COLLECTOR_ENDPOINT` = `https://<phoenix host>/v1/traces` and `PHOENIX_PUBLIC_URL` = `https://<phoenix host>`.
+
+**Phoenix on the free tier: what happens on restart**
+
+- **Traces are not kept.** The free plan has no disk, so Phoenix stores its data in `/tmp`. Every restart, redeploy and idle spin-down starts it empty. Render spins free services down after about 15 minutes without traffic, so expect to lose traces often. Export anything you need to keep first.
+- **Cold starts.** After a spin-down the first request takes about 50 seconds for each service.
+- **Trace endpoint is unauthenticated, and the UI is public.** Phoenix auth is off (`PHOENIX_ENABLE_AUTH=false`) because current Phoenix images enable auth by default and reject the backend's unauthenticated trace export. Anyone with the URL can read traces, which include users' questions and document excerpts. Treat this as a demo setup. Do not use real or sensitive documents.
+- **Health checks add noise.** Render's probes of `/healthz` show up as spans in the `crag-pipeline` project.
+- **Tight memory.** Each free service has 512 MB of RAM. If Phoenix restarts on its own, check its logs for out-of-memory kills.
+- **Phoenix Cloud no longer exists.** It was retired, so there is no free hosted option. Arize AX would need different credentials and a code change.
+
+**Other free-tier limits.** The backend also has no disk, so uploaded PDFs and the Chroma index are lost on restart, redeploy and idle spin-down, and users must re-upload. For anything durable, use a paid plan with a disk (`/app/state` for the backend, a disk for Phoenix) and turn Phoenix auth on. Vercel and Netlify cannot host the backend (no persistent disk), and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
 
 ## Testing
 

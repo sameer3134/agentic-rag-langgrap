@@ -1,0 +1,38 @@
+# Production-style stack. Only the frontend (BFF) is exposed to the host:
+# the backend is reachable solely on the internal network, behind the shared API key.
+#
+#   cp .env.example .env     # set OPENAI_API_KEY and BACKEND_API_KEY (16+ chars)
+#   docker compose up --build
+services:
+  backend:
+    build: ./backend
+    environment:
+      APP_ENV: production
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in .env}
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY (16+ chars) in .env}
+      PHOENIX_PUBLIC_URL: ${PHOENIX_PUBLIC_URL:-http://localhost:6006}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - crag_state:/app/state
+    ports:
+      - "127.0.0.1:6006:6006" # Phoenix UI, bound to localhost only
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      NODE_ENV: production
+      BACKEND_URL: http://backend:8000
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY (16+ chars) in .env}
+      LOG_LEVEL: ${FRONTEND_LOG_LEVEL:-info}
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  crag_state:

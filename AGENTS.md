@@ -40,6 +40,7 @@ npm test                     # backend pytest + frontend vitest, both with the 9
 npm run test:backend         # cd backend && python -m pytest
 npm run test:frontend        # vitest run --coverage
 npm run typecheck && npm run build
+docker compose up --build   # production-style stack; needs OPENAI_API_KEY and BACKEND_API_KEY in .env
 ```
 
 Single backend test: `cd backend && python -m pytest tests/test_graph.py -k route --no-cov`. Single frontend test: `npm exec -w frontend -- vitest run tests/routes.test.ts`.
@@ -65,19 +66,31 @@ Don't change these without updating the PRD and tests:
 - **Ingestion** never raises on a bad file. It records `"<name>: <reason>"` in `IngestResult.failed` and continues with the batch.
 - **Observability:** `setup_observability()` must stay idempotent and be called once at app startup. Instrumentation is automatic via `LangChainInstrumentor`, so don't add manual span wrapping unless the PRD asks for it. Phoenix uses `notebook_environment="streamlit"` (a leftover from the Streamlit design; a test asserts it, so change both together if you revisit it). `api/main.py` calls `setup_observability()` in the FastAPI lifespan.
 
+## Configuration rules
+
+- **All backend config goes through `backend/config.py`.** Static product behaviour (models, `GRADE_THRESHOLD`, `MAX_ITERATIONS`, `RETRIEVAL_TOP_K`, chunking, LLM timeout/retries, upload and query limits) is a constant there. Deploy-specific values come from `get_settings()`, which validates and reports all problems together. Don't call `os.getenv` elsewhere (the one exception is `observability.py`, whose tests exercise that contract) and don't hard-code a model name or threshold in a module.
+- **All frontend env access goes through `frontend/lib/server/env.ts`** (`getEnv()`, memoised, zod-validated). Static values (limits, timeouts, route names, `PASS_THRESHOLD`) live in `frontend/lib/config.ts`. Never read `process.env` anywhere else. Tests must call `resetEnvCache()` (done globally in `tests/setup.ts`).
+- Production requires `OPENAI_API_KEY` and a 16+ character `BACKEND_API_KEY` on the backend, and `BACKEND_API_KEY` on the frontend. Both services must exit at startup if they are missing (`validate_for_runtime`, `lib/server/boot.ts`). Don't weaken this to make a deployment "just work".
+- The two limit sets (`MAX_QUERY_LENGTH`, `MAX_UPLOAD_FILES`, `MAX_UPLOAD_BYTES`) and the pass threshold are duplicated across `config.py` and `lib/config.ts`. `test_config.py` and `platform.test.tsx` pin them; change both sides together.
+- The logger must never throw (it falls back to `info` if env is invalid), and error responses must never contain exception text: log it with the request id, return a generic message or a reference.
+
 ## Backend HTTP layer
 
 - `backend/api/main.py` is a thin layer over `ingest_pdfs` and `build_graph()`. Keep business logic in `ingest.py` and `graph/`.
 - Endpoints are sync `def` so FastAPI runs the blocking LangChain calls in its threadpool. Don't make them `async def` without moving the calls off the event loop.
-- Every route requires `X-API-Key` when `BACKEND_API_KEY` is set (`require_api_key` dependency, constant-time compare). There is deliberately **no CORS**: only the BFF calls this service.
+- `/healthz` is public (liveness only). Every `/api` route requires `X-API-Key` when `BACKEND_API_KEY` is set (`require_api_key` dependency, constant-time compare). There is deliberately **no CORS**: only the BFF calls this service.
 - `/api/query` pairs `retrieved_docs` with `grade_results` by index. Each query is stateless.
-- Uploaded filenames are reduced to their basename and only `.pdf` is accepted.
+- Uploads are streamed to a temp file, capped at `MAX_UPLOAD_BYTES`, must start with `%PDF-`, use sanitised basenames (both `/` and `\\` stripped), and are moved into place atomically. Per-file rejections go in `failed`; the batch continues.
+- Unhandled graph errors return `500` with a reference id only; the exception goes to the log (`logger.exception`).
+- Run a single uvicorn worker (Phoenix is in-process).
 
 ## Frontend: Next.js as a BFF
 
 - **The browser only calls `/api/*` on its own origin** (`frontend/lib/client.ts`). It must never call FastAPI, and nothing may be `NEXT_PUBLIC_*` for backend config. `BACKEND_URL` and `BACKEND_API_KEY` are read only in `lib/server/backend.ts`.
 - `lib/server/**` is server-only. Import it from `app/api/**/route.ts` only, never from components or `lib/client.ts`.
 - Route handlers do four things: validate input (`lib/server/limits.ts`), call `backendFetch`, map the result with `lib/server/views.ts`, and convert errors with `toErrorResponse`. Errors are always `{error: string}`; backend 400/422 pass through, everything else becomes 502 (unreachable or backend fault) or 504 (timeout). Never forward raw backend stack traces or unknown error messages.
+- Every BFF response carries `X-Request-ID` (reused from the caller if well-formed) and `Cache-Control: no-store`; the id is forwarded to the backend.
+- Security headers live in `frontend/security-headers.mjs` (CSP, frame, nosniff, HSTS...). `connect-src 'self'` is intentional: the browser must never call another origin.
 - Next.js only allows HTTP-method exports (and config like `dynamic`) from `route.ts`. Put constants and helpers in `lib/`.
 - View models live in `lib/types.ts` and are the contract between BFF and UI. When the backend response shape changes, update the Pydantic models in `backend/api/main.py`, the raw types and mappers in `lib/server/views.ts`, and the tests together.
 - `PASS_THRESHOLD` in `lib/server/views.ts` mirrors `GRADE_THRESHOLD` in `backend/graph/nodes.py`. Change both or neither.

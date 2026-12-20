@@ -21,6 +21,10 @@ This amendment **supersedes** the file paths, Assumption 3 and the CORS and prox
 | 95% coverage gate | Backend: `pytest-cov` with branch coverage, `--cov-fail-under=95` (`backend/pyproject.toml`). Frontend: Vitest + v8 coverage with 95% thresholds on lines, statements, functions and branches. Both currently at 100%. |
 | Frontend test stack | Vitest 3, Testing Library, jsdom (components) and node environment (route handlers). Vitest is pinned to 3.x because Vitest 5 pulls in a native bundler that failed to install on Windows. |
 
+### Amendment 2: production readiness
+
+Adds `backend/config.py` (static constants plus validated settings with production fail-fast), `frontend/lib/config.ts` and `frontend/lib/server/env.ts` (zod-validated, memoised), a structured logger, request ids end to end, error redaction, a streaming upload path with size and `%PDF-` checks, a request-size guard in the BFF, security headers, `/healthz`, `/docs` off in production, `error.tsx`, accessibility fixes, boot-time validation that exits in production, Dockerfiles and a compose file. A review pass fixed: the logger throwing when env was invalid; exception text leaking via the 500 handler; unbounded in-memory uploads; non-atomic writes; per-query vector-store construction; missing LLM timeouts; duplicate React keys. Tests: backend 96, frontend 84, both at 100% with the 95% gate. Production smoke test confirmed headers, auth, request-id echo, the 413 guard, and that the server exits when the key is missing. **Docker images were not built** (daemon unavailable).
+
 New tasks added by the amendment: **T9** move to `backend/` and add root workspace; **T10** BFF route handlers and server modules; **T11** frontend tests and coverage gate; **T12** backend coverage additions (auth, lifespan, ingest/graph edge cases).
 
 Verified by a live smoke test: the real FastAPI app (graph and Phoenix stubbed) with `BACKEND_API_KEY` set, plus the real `next start`. A direct backend call without the key returned 401; BFF health, query, blank-query (400) and mixed PDF/non-PDF ingest all behaved as specified.

@@ -53,7 +53,8 @@ Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generat
 package.json            Root: npm workspace + scripts that drive both services
 backend/                Python service (FastAPI + LangGraph)
   app.py                ASGI entry point (uvicorn app:app)
-  api/main.py           HTTP layer: /api/health, /api/ingest, /api/query, API-key check
+  config.py             ALL configuration: static constants + validated env settings
+  api/main.py           HTTP layer: /healthz, /api/health, /api/ingest, /api/query, API-key check
   graph/                state.py, nodes.py, graph.py (the CRAG state machine)
   ingest.py             PDF ingestion: hash, dedup, chunk, embed, store
   observability.py      Phoenix launch + LangChain auto-instrumentation
@@ -62,13 +63,19 @@ backend/                Python service (FastAPI + LangGraph)
   data/uploads/         Uploaded PDFs (contents git-ignored)
   pyproject.toml        pytest + coverage config
   requirements*.txt     Runtime and dev dependencies
+  Dockerfile            Non-root image with health check
 frontend/               Next.js service (UI + BFF)
   app/page.tsx          The page
   app/api/*/route.ts    BFF route handlers: health, ingest, query
   components/           UploadSection, QuerySection, DebugPanel, StatusList
+  lib/config.ts         Static config: limits, timeouts, routes, pass threshold (no secrets)
   lib/client.ts         Browser → BFF client
-  lib/server/           Server-only: backend client, view mappers, limits, error helpers
+  lib/server/           Server-only: env.ts (validated env), backend client, logger, boot check, view mappers
   lib/types.ts          View-model types shared by BFF and UI
+  security-headers.mjs  CSP and other headers applied to every response
+  instrumentation.ts    Validates env at boot (production exits on bad config)
+  Dockerfile            Multi-stage standalone image (build context = repo root)
+docker-compose.yml      Production-style stack: only the BFF is exposed
   tests/                Vitest suites (coverage gate: 95%)
 PRD-agentic-crag-pipeline.md   Product requirements
 issues/                        Per-PR implementation specs
@@ -85,23 +92,33 @@ npm install                    # installs the frontend workspace
 npm run setup:backend          # pip install -r backend/requirements-dev.txt
 
 cp backend/.env.example backend/.env       # set OPENAI_API_KEY
-cp frontend/.env.example frontend/.env.local
+cp frontend/.env.example frontend/.env.local   # NODE_ENV, BACKEND_URL, BACKEND_API_KEY
 ```
 
 ### Configuration
 
+Configuration is deliberately split in two:
+
+- **Static config** (product behaviour: models, thresholds, chunking, limits, timeouts, route names) lives in code: `backend/config.py` and `frontend/lib/config.ts`. Changing it is a reviewed code change with tests, never a deploy toggle. The shared limits and the pass threshold are mirrored in both files, and tests pin them.
+- **Environment config** (secrets, URLs, paths, ports) is read and **validated once**, in `backend/config.py::get_settings()` and `frontend/lib/server/env.ts`. All problems are reported together. In production both services **refuse to start** if required secrets are missing or too short.
+
 | Service | Variable | Default | Purpose |
 |---|---|---|---|
-| backend | `OPENAI_API_KEY` | none (required) | Embeddings, grader, generator |
-| backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence (relative to `backend/`) |
-| backend | `PHOENIX_PORT` | `6006` | Phoenix UI port |
-| backend | `PHOENIX_TRACE_DIR` | `./phoenix_traces` | Trace persistence |
-| backend | `UPLOAD_DIR` | `data/uploads` | Where uploaded PDFs are saved |
-| backend | `BACKEND_API_KEY` | empty | If set, every `/api` request needs a matching `X-API-Key` |
-| frontend | `BACKEND_URL` | `http://localhost:8000` | Where the BFF reaches FastAPI (server-side only) |
-| frontend | `BACKEND_API_KEY` | empty | Sent by the BFF as `X-API-Key`; must match the backend |
+| backend | `APP_ENV` | `development` | `production` enforces secrets and disables `/docs` |
+| backend | `OPENAI_API_KEY` | none | Embeddings, grader, generator (required in production) |
+| backend | `BACKEND_API_KEY` | empty | Shared secret; every `/api` call needs a matching `X-API-Key`. Required, 16+ chars, in production |
+| backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence |
+| backend | `UPLOAD_DIR` | `data/uploads` | Uploaded PDFs |
+| backend | `ENABLE_OBSERVABILITY` | `true` | Start Phoenix in-process |
+| backend | `PHOENIX_PORT` / `PHOENIX_TRACE_DIR` | `6006` / `./phoenix_traces` | Phoenix port and trace storage |
+| backend | `PHOENIX_PUBLIC_URL` | `http://localhost:{PHOENIX_PORT}` | Link shown in the UI (set this behind a proxy or in Docker) |
+| backend | `LOG_LEVEL` | `INFO` | Python log level |
+| frontend | `NODE_ENV` | `development` | `production` enforces the API key |
+| frontend | `BACKEND_URL` | `http://localhost:8000` | Where the BFF reaches FastAPI (http/https URL, server-side only) |
+| frontend | `BACKEND_API_KEY` | empty | Sent as `X-API-Key`; must equal the backend's. Required in production |
+| frontend | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 
-Nothing in the frontend is `NEXT_PUBLIC_*`, so no backend detail reaches the browser. Set the same random `BACKEND_API_KEY` on both sides to lock the backend to the BFF.
+Nothing in the frontend is `NEXT_PUBLIC_*`, so no backend detail reaches the browser. Generate the shared key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 ## Run
 
@@ -110,7 +127,7 @@ npm run dev:backend      # FastAPI on :8000, also starts Phoenix on :6006
 npm run dev:frontend     # Next.js on :3000
 ```
 
-Open http://localhost:3000. Upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. FastAPI's own docs are at http://localhost:8000/docs (they require the API key if one is configured).
+Open http://localhost:3000. Upload PDFs, ask a question, and expand **Debug / Trace** to see each retrieved chunk with its grade, the reformulated query and the iteration count. FastAPI's interactive docs are at http://localhost:8000/docs in development only.
 
 ### HTTP API
 
@@ -122,7 +139,7 @@ Browser-facing (BFF, `frontend/app/api/*`):
 | `POST /api/ingest` | Multipart `files[]`: PDFs only, max 20 files of 25 MB. Returns `{ingested, skipped, failed}` |
 | `POST /api/query` | `{"query": "..."}`, 1–2000 chars. Returns `{answer, originalQuery, reformulatedQuery, iterations, chunks[]}`. Errors are `{error}` |
 
-Internal (FastAPI, `backend/api/main.py`): `GET /api/health`, `POST /api/ingest`, `POST /api/query`, called only by the BFF.
+Internal (FastAPI, `backend/api/main.py`): `GET /api/health`, `POST /api/ingest`, `POST /api/query` (all need `X-API-Key` when configured), plus the public `GET /healthz` liveness probe.
 
 ### Ingestion behaviour
 
@@ -130,9 +147,31 @@ Internal (FastAPI, `backend/api/main.py`): `GET /api/health`, `POST /api/ingest`
 - Text is split with `RecursiveCharacterTextSplitter` (1000 characters, 200 overlap) page by page. Chunks carry `source`, `doc_hash` and `page` (0-based).
 - Corrupt, password-protected and scanned PDFs land in `failed` with a reason; the rest of the batch continues.
 
+## Production
+
+```bash
+cp .env.example .env        # set OPENAI_API_KEY and BACKEND_API_KEY (16+ chars)
+docker compose up --build
+```
+
+The compose stack exposes **only the frontend** on :3000 (Phoenix on `127.0.0.1:6006`). The backend is reachable solely on the internal network and only with the shared key. State (Chroma, traces, uploads) lives in the `crag_state` volume.
+
+Hardening in place:
+
+- **Fail fast:** invalid or missing production config stops both services at boot with a clear message.
+- **Backend:** constant-time API-key check; public `/healthz` for probes; `/docs` and OpenAPI off in production; uploads streamed with a 25 MB cap, `%PDF-` signature check, sanitised names and atomic writes; 500s return a reference id, never exception text; LLM calls have timeouts and bounded retries; vector store is created once per process; request ids propagate BFF → backend and appear in logs.
+- **Frontend/BFF:** validated env; request-size guard before buffering; per-route input limits; safe error mapping with structured JSON logs; `Cache-Control: no-store` on API responses; CSP, `X-Frame-Options: DENY`, `nosniff`, HSTS and other headers on every response; `poweredByHeader` off; error boundary; keyboard-accessible upload and `role=alert` errors.
+- **Containers:** non-root users, health checks, multi-stage frontend image with Next.js standalone output.
+
+Operational notes:
+
+- Run **one backend worker**. Phoenix runs in-process and the CRAG graph is built once; scale by running more containers behind a load balancer only after moving Phoenix out of process (set `ENABLE_OBSERVABILITY=false` and point instrumentation at a standalone collector).
+- Terminate TLS in front of the frontend (the HSTS header assumes HTTPS).
+- The Docker images have not been built in CI yet; see "Known limitations".
+
 ## Testing
 
-Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both. Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
+Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 96 tests, frontend 84). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
 
 ```bash
 npm test                  # backend (pytest + coverage) then frontend (vitest + coverage)
@@ -142,8 +181,17 @@ npm run typecheck         # tsc --noEmit
 npm run build             # next build
 ```
 
-- **Backend:** ingestion (dedup, chunking, errors, hash metadata), graph (grading, routing, `not_found`, `generate` filtering, 2-iteration cap), observability idempotency, and the API (auth, validation, lifespan, upload sanitising).
-- **Frontend:** BFF route handlers (validation, limits, error mapping, no-backend short-circuits), the server-side backend client (timeouts, auth header, error mapping), view mappers, the browser client, and component behaviour (upload, loading, answer-above-debug, chunk colouring).
+- **Backend:** settings parsing and production validation, ingestion (dedup, chunking, errors, hash metadata), graph (grading, routing, `not_found`, `generate` filtering, 2-iteration cap, LLM timeouts, cached retriever), observability idempotency, and the API (auth, request ids, validation, upload limits and signature checks, error redaction, lifespan, docs gating).
+- **Frontend:** env validation and boot fail-fast, BFF route handlers (validation, limits, request ids, error redaction, no-backend short-circuits), the server-side backend client, logger, view mappers, security headers, static config contract, the error boundary, the browser client, and component behaviour including keyboard and screen-reader paths.
+
+## Known limitations
+
+- **Docker images are unverified.** The Dockerfiles and compose file were validated (`docker compose config`, and the standalone output layout was checked), but the daemon was unavailable, so the images have not been built or run.
+- Grading calls run sequentially (5 LLM calls per attempt). Parallelising them needs context-propagating batching to keep Phoenix spans attached, so it was left out.
+- Only the latest reformulated query is kept in state, so the debug panel shows original → latest.
+- `GradeResult.score`/`reason` are not yet explicit Phoenix span attributes (PRD).
+- No rate limiting or user authentication (single-tenant, behind your own gateway).
+- Backend dependencies are pinned to minor series, not hash-locked.
 
 ## Roadmap
 

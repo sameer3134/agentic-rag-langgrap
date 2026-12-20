@@ -260,7 +260,10 @@ def _fake_module(name: str, **attrs):
 
 
 class TestGroqProvider:
-    """LLM_PROVIDER=groq swaps chat models and embeddings; default stays on OpenAI.
+    """LLM_PROVIDER=groq swaps chat models; EMBEDDING_PROVIDER=local swaps
+    embeddings (independently — EMBEDDING_PROVIDER defaults to "openai" even
+    when LLM_PROVIDER=groq, since local embeddings need real memory: OOM'd a
+    512 MB Render instance in practice). Both default to OpenAI.
 
     langchain-groq / langchain-huggingface are optional (requirements-groq.txt,
     not installed here), so fakes are injected via sys.modules rather than
@@ -280,8 +283,8 @@ class TestGroqProvider:
         )
         assert result is chat.return_value
 
-    def test_vectorstore_uses_local_embeddings_when_groq(self, monkeypatch):
-        monkeypatch.setenv("LLM_PROVIDER", "groq")
+    def test_vectorstore_uses_local_embeddings_when_embedding_provider_is_local(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
         store = MagicMock(name="store")
         chroma_cls = MagicMock(return_value=store)
         hf_embeddings = MagicMock()
@@ -297,6 +300,20 @@ class TestGroqProvider:
 
         hf_embeddings.assert_called_once_with(model_name=config.LOCAL_EMBEDDING_MODEL)
         assert chroma_cls.call_args.kwargs["embedding_function"] is hf_embeddings.return_value
+
+    def test_vectorstore_stays_on_openai_embeddings_when_llm_provider_is_groq(self, monkeypatch):
+        monkeypatch.setenv("LLM_PROVIDER", "groq")  # embeddings unaffected: EMBEDDING_PROVIDER defaults to "openai"
+        store = MagicMock(name="store")
+        chroma_cls = MagicMock(return_value=store)
+        openai_embeddings = MagicMock()
+        monkeypatch.setattr("langchain_chroma.Chroma", chroma_cls)
+        monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", openai_embeddings)
+
+        nodes = make_nodes("crag_t")
+        nodes["retrieve"](make_state())
+
+        openai_embeddings.assert_called_once_with(model=config.EMBEDDING_MODEL)
+        assert chroma_cls.call_args.kwargs["embedding_function"] is openai_embeddings.return_value
 
 
 # --------------------------------------------------------------------------- #

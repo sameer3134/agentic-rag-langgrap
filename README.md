@@ -49,13 +49,14 @@ Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generat
 
 ### Free LLM provider
 
-`LLM_PROVIDER=openai` (default) is the table above and needs `OPENAI_API_KEY`. Set `LLM_PROVIDER=groq` instead to run without an OpenAI key or any paid account:
+`LLM_PROVIDER` and `EMBEDDING_PROVIDER` default to `openai` (the table above) and need `OPENAI_API_KEY`. They're independent settings:
 
-- **Chat** (grading, reformulation, generation) runs on [Groq](https://console.groq.com)'s free tier: `openai/gpt-oss-20b` in place of `gpt-4o-mini`, `openai/gpt-oss-120b` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of `OPENAI_API_KEY`. (Groq's free-tier model lineup changes over time — if either model stops working, check `GET https://api.groq.com/openai/v1/models` with your key and update `GROQ_GRADER_MODEL`/`GROQ_GENERATOR_MODEL` in `backend/config.py`.)
-- **Embeddings** run locally via `sentence-transformers/all-MiniLM-L6-v2` — Groq has no embeddings API, and this needs no key or network call after the model is first downloaded.
-- Install the extra dependencies first: `pip install -r backend/requirements-groq.txt`. This pulls in a CPU build of PyTorch (~1 GB download) and uses real memory at runtime — don't enable it on a small instance (e.g. Render's free 512 MB plan) without checking it fits.
-- A Chroma collection's vectors are tied to the embedding model that created them. **Don't switch `LLM_PROVIDER` on a workspace that already has ingested documents** — re-ingest them, or similarity search returns nonsense.
-- Answer quality is lower than `gpt-4o`/`gpt-4o-mini`: this is for getting the pipeline running end to end at zero cost, not a drop-in replacement.
+- **`LLM_PROVIDER=groq`** runs chat (grading, reformulation, generation) on [Groq](https://console.groq.com)'s free tier instead: `openai/gpt-oss-20b` in place of `gpt-4o-mini`, `openai/gpt-oss-120b` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of (or alongside) `OPENAI_API_KEY`. (Groq's free-tier model lineup changes over time — if either model stops working, check `GET https://api.groq.com/openai/v1/models` with your key and update `GROQ_GRADER_MODEL`/`GROQ_GENERATOR_MODEL` in `backend/config.py`.)
+- **`EMBEDDING_PROVIDER=local`** runs embeddings locally via `sentence-transformers/all-MiniLM-L6-v2` instead of OpenAI — no key or network call needed after the model is first downloaded, but it pulls in a CPU build of PyTorch (~1 GB) and uses real memory at runtime. **Confirmed on Render's free 512 MB plan: an ingest request with `EMBEDDING_PROVIDER=local` ran the instance out of memory and crashed it.** Don't use this on a small instance. `EMBEDDING_PROVIDER` stays `openai` by default even when `LLM_PROVIDER=groq` — set it to `local` only if you've checked it fits.
+- Setting only `LLM_PROVIDER=groq` (embeddings left on `openai`) is the practical "no OpenAI *paid* account" option: it needs an `OPENAI_API_KEY`, but embeddings are inexpensive enough that OpenAI's free trial credit usually covers real use.
+- Install the extra dependency for chat-only Groq, or both for local embeddings too: `pip install -r backend/requirements-groq.txt`.
+- A Chroma collection's vectors are tied to the embedding model that created them. **Don't switch `EMBEDDING_PROVIDER` on a workspace that already has ingested documents** — re-ingest them, or similarity search returns nonsense.
+- Answer quality with Groq's models is lower than `gpt-4o`/`gpt-4o-mini`: this is for getting the pipeline running at low or zero cost, not a drop-in replacement.
 
 ### Workspaces (per-user isolation)
 
@@ -111,7 +112,7 @@ cp backend/.env.example backend/.env       # set OPENAI_API_KEY
 cp frontend/.env.example frontend/.env.local   # NODE_ENV, BACKEND_URL, BACKEND_API_KEY
 ```
 
-No OpenAI account? Run on [Groq's free tier](#free-llm-provider) instead: `pip install -r backend/requirements-groq.txt` on top of the above, then set `LLM_PROVIDER=groq` and `GROQ_API_KEY` in `backend/.env` instead of `OPENAI_API_KEY`.
+No OpenAI account? Run chat on [Groq's free tier](#free-llm-provider) instead: `pip install -r backend/requirements-groq.txt` on top of the above, then set `LLM_PROVIDER=groq` and `GROQ_API_KEY` in `backend/.env`. Embeddings still default to OpenAI (`OPENAI_API_KEY`) unless you also set `EMBEDDING_PROVIDER=local` — read the memory-use warning in that section first.
 
 ### Configuration
 
@@ -123,8 +124,9 @@ Configuration is deliberately split in two:
 | Service | Variable | Default | Purpose |
 |---|---|---|---|
 | backend | `APP_ENV` | `development` | `production` enforces secrets and disables `/docs` |
-| backend | `LLM_PROVIDER` | `openai` | `openai` or `groq` — see [Free LLM provider](#free-llm-provider) |
-| backend | `OPENAI_API_KEY` | none | Embeddings, grader, generator. Required in production when `LLM_PROVIDER=openai` |
+| backend | `LLM_PROVIDER` | `openai` | `openai` or `groq` (chat only) — see [Free LLM provider](#free-llm-provider) |
+| backend | `EMBEDDING_PROVIDER` | `openai` | `openai` or `local` (sentence-transformers). Independent of `LLM_PROVIDER` |
+| backend | `OPENAI_API_KEY` | none | Grader, generator (if `LLM_PROVIDER=openai`); embeddings (if `EMBEDDING_PROVIDER=openai`, the default) |
 | backend | `GROQ_API_KEY` | none | Grader, generator. Required in production when `LLM_PROVIDER=groq` |
 | backend | `BACKEND_API_KEY` | empty | Shared secret; every `/api` call needs a matching `X-API-Key`. Required, 16+ chars, in production |
 | backend | `CHROMA_PERSIST_DIR` | `./chroma_db` | Chroma persistence |

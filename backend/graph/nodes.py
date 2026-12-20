@@ -75,7 +75,7 @@ def make_nodes(collection_name: str) -> dict[str, Any]:
 
             # Must match ingest.py's _get_vectorstore(): a query embedded with
             # a different model/provider than its stored chunks is meaningless.
-            if get_settings().llm_provider == "groq":
+            if get_settings().embedding_provider == "local":
                 from langchain_huggingface import HuggingFaceEmbeddings
                 embedding_function = HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
             else:

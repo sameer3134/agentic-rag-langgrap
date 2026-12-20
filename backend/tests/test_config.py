@@ -9,9 +9,9 @@ import config
 from config import ConfigError, get_settings, validate_for_runtime
 
 ENV_NAMES = (
-    "APP_ENV", "LLM_PROVIDER", "OPENAI_API_KEY", "GROQ_API_KEY", "BACKEND_API_KEY", "CHROMA_PERSIST_DIR",
-    "UPLOAD_DIR", "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY",
-    "LOG_LEVEL",
+    "APP_ENV", "LLM_PROVIDER", "EMBEDDING_PROVIDER", "OPENAI_API_KEY", "GROQ_API_KEY", "BACKEND_API_KEY",
+    "CHROMA_PERSIST_DIR", "UPLOAD_DIR", "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT",
+    "ENABLE_OBSERVABILITY", "LOG_LEVEL",
 )
 
 
@@ -32,6 +32,7 @@ def test_defaults():
     assert s.enable_observability is True
     assert s.log_level == "INFO"
     assert s.llm_provider == "openai"
+    assert s.embedding_provider == "openai"
     assert s.openai_api_key is None and s.groq_api_key is None and s.backend_api_key is None
 
 
@@ -46,12 +47,14 @@ def test_reads_environment(monkeypatch):
     monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006/v1/traces")
     monkeypatch.setenv("LLM_PROVIDER", "GROQ")
     monkeypatch.setenv("GROQ_API_KEY", " gsk-x ")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "LOCAL")
     s = get_settings()
     assert s.phoenix_collector_endpoint == "http://phoenix:6006/v1/traces"
     assert s.is_production
     assert s.openai_api_key == "sk-x"
     assert s.llm_provider == "groq"
     assert s.groq_api_key == "gsk-x"
+    assert s.embedding_provider == "local"
     assert s.chroma_persist_dir == "/data/chroma"
     assert s.upload_dir == Path("/data/up")
     assert s.phoenix_port == 7000 and s.phoenix_public_url == "http://localhost:7000"
@@ -101,6 +104,17 @@ def test_llm_provider_is_case_insensitive(monkeypatch):
     assert get_settings().llm_provider == "groq"
 
 
+def test_invalid_embedding_provider_rejected(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "cohere")
+    with pytest.raises(ConfigError, match="EMBEDDING_PROVIDER"):
+        get_settings()
+
+
+def test_embedding_provider_is_case_insensitive(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "Local")
+    assert get_settings().embedding_provider == "local"
+
+
 def test_development_does_not_require_secrets():
     validate_for_runtime(get_settings())  # no raise
 
@@ -129,8 +143,11 @@ def test_production_accepts_valid_config(monkeypatch):
 
 
 def test_production_with_groq_provider_requires_groq_key_not_openai(monkeypatch):
+    # EMBEDDING_PROVIDER defaults to "openai" regardless of LLM_PROVIDER, so this
+    # also needs OPENAI_API_KEY unless EMBEDDING_PROVIDER=local is set too.
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
     monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
     with pytest.raises(ConfigError) as exc:
         validate_for_runtime(get_settings())
@@ -141,9 +158,31 @@ def test_production_with_groq_provider_requires_groq_key_not_openai(monkeypatch)
 def test_production_with_groq_provider_and_key_passes_without_openai_key(monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
     monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
     monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
     validate_for_runtime(get_settings())  # no raise, no OPENAI_API_KEY needed
+
+
+def test_production_groq_chat_with_default_embedding_provider_still_needs_openai_key(monkeypatch):
+    """The hybrid (and default) setup: Groq chat, OpenAI embeddings. Fixes the
+    real failure mode this guards against: local embeddings OOM'd a 512 MB
+    Render instance under an actual ingest request."""
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    with pytest.raises(ConfigError, match="OPENAI_API_KEY is required in production when EMBEDDING_PROVIDER=openai"):
+        validate_for_runtime(get_settings())
+
+
+def test_production_groq_chat_with_openai_embeddings_passes(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-x")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    validate_for_runtime(get_settings())  # no raise
 
 
 def test_static_constants_match_the_spec():
@@ -155,6 +194,7 @@ def test_static_constants_match_the_spec():
     assert config.GRADER_MODEL == "gpt-4o-mini" and config.GENERATOR_MODEL == "gpt-4o"
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
     assert config.LLM_PROVIDERS == ("openai", "groq")
+    assert config.EMBEDDING_PROVIDERS == ("openai", "local")
     assert config.GROQ_MODEL_MAP == {
         "gpt-4o-mini": "openai/gpt-oss-20b",
         "gpt-4o": "openai/gpt-oss-120b",

@@ -1,9 +1,14 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+beforeEach(() => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
 import { GET as health } from "@/app/api/health/route";
 import { POST as ingest } from "@/app/api/ingest/route";
 import { POST as query } from "@/app/api/query/route";
-import { MAX_FILES, MAX_FILE_BYTES, MAX_QUERY_LENGTH } from "@/lib/server/limits";
+import { LIMITS } from "@/lib/config";
 
 function stubBackend(response: Response | (() => never)) {
   const fn = vi.fn(async () => {
@@ -29,12 +34,11 @@ function uploadRequest(files: File[]) {
   return new Request("http://bff/api/ingest", { method: "POST", body: form });
 }
 
-afterEach(() => vi.unstubAllEnvs());
 
 describe("GET /api/health", () => {
   it("returns the UI view model", async () => {
     stubBackend(Response.json({ status: "ok", phoenix_url: "http://localhost:6006" }));
-    const res = await health();
+    const res = await health(new Request("http://bff/api/health"));
     expect(await res.json()).toEqual({ status: "ok", phoenixUrl: "http://localhost:6006" });
   });
 
@@ -42,7 +46,7 @@ describe("GET /api/health", () => {
     stubBackend(() => {
       throw new TypeError("fetch failed");
     });
-    const res = await health();
+    const res = await health(new Request("http://bff/api/health"));
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ error: "Can't reach the backend service." });
   });
@@ -83,7 +87,7 @@ describe("POST /api/query", () => {
 
   it("rejects over-long questions", async () => {
     const fetchFn = stubBackend(Response.json({}));
-    const res = await query(jsonRequest({ query: "x".repeat(MAX_QUERY_LENGTH + 1) }));
+    const res = await query(jsonRequest({ query: "x".repeat(LIMITS.maxQueryLength + 1) }));
     expect(res.status).toBe(400);
     expect(fetchFn).not.toHaveBeenCalled();
   });
@@ -109,7 +113,7 @@ describe("POST /api/ingest", () => {
   it("rejects non-PDFs and oversize files locally, forwarding only valid ones", async () => {
     const fetchFn = stubBackend(Response.json({ ingested: ["ok.pdf"], skipped: [], failed: ["x.pdf: bad"] }));
     const res = await ingest(
-      uploadRequest([pdf("ok.pdf"), new File(["hi"], "notes.txt"), pdf("big.PDF", MAX_FILE_BYTES + 1)]),
+      uploadRequest([pdf("ok.pdf"), new File(["hi"], "notes.txt"), pdf("big.PDF", LIMITS.maxFileBytes + 1)]),
     );
 
     expect(await res.json()).toEqual({
@@ -132,7 +136,7 @@ describe("POST /api/ingest", () => {
   it("400s when no files, too many files, or not multipart", async () => {
     const fetchFn = stubBackend(Response.json({}));
     expect((await ingest(uploadRequest([]))).status).toBe(400);
-    expect((await ingest(uploadRequest(Array.from({ length: MAX_FILES + 1 }, () => pdf())))).status).toBe(400);
+    expect((await ingest(uploadRequest(Array.from({ length: LIMITS.maxFiles + 1 }, () => pdf())))).status).toBe(400);
     expect(
       (await ingest(new Request("http://bff/api/ingest", { method: "POST", body: "plain" }))).status,
     ).toBe(400);
@@ -145,5 +149,49 @@ describe("POST /api/ingest", () => {
     });
     const res = await ingest(uploadRequest([pdf()]));
     expect(res.status).toBe(502);
+  });
+});
+
+describe("BFF cross-cutting behaviour", () => {
+  it("echoes a valid X-Request-ID, forwards it to the backend, and marks responses no-store", async () => {
+    const fetchFn = stubBackend(Response.json({ status: "ok", phoenix_url: "http://x" }));
+    const res = await health(new Request("http://bff/api/health", { headers: { "X-Request-ID": "trace-1" } }));
+
+    expect(res.headers.get("X-Request-ID")).toBe("trace-1");
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>)["X-Request-ID"]).toBe("trace-1");
+  });
+
+  it("refuses oversized uploads from Content-Length before reading the body", async () => {
+    const fetchFn = stubBackend(Response.json({}));
+    const req = new Request("http://bff/api/ingest", {
+      method: "POST",
+      headers: { "content-length": String(LIMITS.maxRequestBytes + 1) },
+      body: "x",
+    });
+    const res = await ingest(req);
+
+    expect(res.status).toBe(413);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("turns a misconfigured environment into a generic 500 (details only in logs)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BACKEND_API_KEY", "");
+    stubBackend(Response.json({}));
+    const res = await query(jsonRequest({ query: "q" }));
+
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "Unexpected server error." });
+  });
+
+  it("sends the API key from the server environment, never from the client", async () => {
+    vi.stubEnv("BACKEND_API_KEY", "server-side-secret-123");
+    const fetchFn = stubBackend(Response.json({ status: "ok", phoenix_url: "http://x" }));
+    await health(new Request("http://bff/api/health", { headers: { "X-API-Key": "attacker" } }));
+
+    const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>)["X-API-Key"]).toBe("server-side-secret-123");
   });
 });

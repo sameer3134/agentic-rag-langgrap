@@ -27,7 +27,7 @@ export default function Home() {
         )}
       </header>
       {offline && (
-        <p className="error">
+        <p role="alert" className="error">
           Can&apos;t reach the backend. Start it with <code>npm run dev:backend</code>.
         </p>
       )}

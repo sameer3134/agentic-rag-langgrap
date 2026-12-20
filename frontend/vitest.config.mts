@@ -18,7 +18,7 @@ export default defineConfig({
       // "include untested files" pass yields phantom 0% duplicates. Every source
       // file is imported by a test, and the thresholds below fail if one stops being.
       all: false,
-      include: ["app/**", "components/**", "lib/**"],
+      include: ["app/**", "components/**", "lib/**", "instrumentation.ts", "security-headers.mjs"],
       exclude: ["app/layout.tsx", "lib/types.ts"],
       reporter: ["text", "lcov"],
       thresholds: { lines: 95, statements: 95, functions: 95, branches: 95 },

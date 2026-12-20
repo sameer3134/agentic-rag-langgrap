@@ -79,6 +79,26 @@ describe("UploadSection", () => {
     expect(fn).toHaveBeenCalledWith("/api/ingest", expect.objectContaining({ method: "POST" }));
   });
 
+  it("is keyboard accessible: Enter and Space open the picker", async () => {
+    render(<UploadSection />);
+    const clicked = vi.fn();
+    screen.getByTestId("file-input").addEventListener("click", clicked);
+    const zone = screen.getByRole("button", { name: /Upload PDFs/ });
+
+    zone.focus();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard(" ");
+    await userEvent.keyboard("a");
+    expect(clicked).toHaveBeenCalledTimes(2);
+  });
+
+  it("announces upload errors with role=alert", async () => {
+    stubFetch(() => Response.json({ error: "Upload is too large." }, { status: 413 }));
+    render(<UploadSection />);
+    await userEvent.upload(screen.getByTestId("file-input"), pdf);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Upload is too large.");
+  });
+
   it("opens the file picker when the drop zone is clicked", async () => {
     render(<UploadSection />);
     const clicked = vi.fn();
@@ -163,6 +183,11 @@ describe("QuerySection", () => {
     expect(JSON.parse((fn.mock.calls[0][1] as RequestInit).body as string)).toEqual({ query: "what?" });
   });
 
+  it("shows duplicate filenames without key collisions", () => {
+    render(<StatusList title="Failed" items={["a.pdf: bad", "a.pdf: bad"]} tone="red" />);
+    expect(screen.getAllByText("a.pdf: bad")).toHaveLength(2);
+  });
+
   it("shows the error and clears the previous result on failure", async () => {
     const fn = stubFetch(() => Response.json(view));
     render(<QuerySection />);
@@ -173,7 +198,7 @@ describe("QuerySection", () => {
     fn.mockImplementation(async () => Response.json({ error: "openai down" }, { status: 502 }));
     await userEvent.click(screen.getByRole("button", { name: "Ask" }));
 
-    expect(await screen.findByText("openai down")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("openai down");
     expect(screen.queryByText("The answer is 42.")).not.toBeInTheDocument();
   });
 

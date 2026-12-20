@@ -6,8 +6,8 @@ export function StatusList({ title, items, tone }: { title: string; items: strin
     <div className={`badge ${tone}`}>
       <strong>{title}</strong>
       <ul>
-        {items.map((item) => (
-          <li key={item}>{item}</li>
+        {items.map((item, i) => (
+          <li key={`${i}-${item}`}>{item}</li>
         ))}
       </ul>
     </div>

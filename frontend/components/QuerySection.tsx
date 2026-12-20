@@ -38,10 +38,16 @@ export function QuerySection() {
         />
         <button disabled={loading || !question.trim()}>{loading ? "Thinking…" : "Ask"}</button>
       </form>
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
       {result && (
         <>
-          <div className="answer">{result.answer}</div>
+          <div className="answer" aria-live="polite">
+            {result.answer}
+          </div>
           <DebugPanel result={result} />
         </>
       )}

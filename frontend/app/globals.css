@@ -6,6 +6,7 @@ header { display: flex; justify-content: space-between; align-items: baseline; }
 h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin-top: 2rem; } h3 { font-size: 1rem; }
 a { color: #0969da; }
 .drop { border: 2px dashed var(--border); border-radius: 8px; padding: 32px; text-align: center; cursor: pointer; }
+.drop:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
 .drop.drag { border-color: #0969da; background: #0969da14; }
 .status { display: grid; gap: 8px; margin-top: 12px; }
 .badge { border-left: 4px solid; padding: 6px 12px; border-radius: 4px; }

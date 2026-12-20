@@ -1,7 +1,5 @@
+import { PASS_THRESHOLD } from "../config";
 import type { Chunk, HealthView, QueryView } from "../types";
-
-/** Mirrors GRADE_THRESHOLD in the backend (graph/nodes.py). */
-export const PASS_THRESHOLD = 0.7;
 
 /** Raw shapes returned by the FastAPI service. */
 export interface BackendDocument {

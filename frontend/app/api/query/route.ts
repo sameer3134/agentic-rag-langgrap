@@ -1,34 +1,37 @@
+import { BACKEND_ROUTES, LIMITS, TIMEOUTS_MS } from "@/lib/config";
 import { backendFetch } from "@/lib/server/backend";
-import { jsonError, toErrorResponse } from "@/lib/server/http";
-import { MAX_QUERY_LENGTH } from "@/lib/server/limits";
+import { getRequestId, jsonError, jsonOk, toErrorResponse } from "@/lib/server/http";
 import { toQueryView, type BackendQueryResponse } from "@/lib/server/views";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {
+  const requestId = getRequestId(request);
+
   let payload: unknown;
   try {
     payload = await request.json();
   } catch {
-    return jsonError("Request body must be valid JSON.", 400);
+    return jsonError("Request body must be valid JSON.", 400, requestId);
   }
 
   const raw = (payload as { query?: unknown } | null)?.query;
   const query = typeof raw === "string" ? raw.trim() : "";
-  if (!query) return jsonError("A non-empty question is required.", 400);
-  if (query.length > MAX_QUERY_LENGTH) {
-    return jsonError(`Question must be at most ${MAX_QUERY_LENGTH} characters.`, 400);
+  if (!query) return jsonError("A non-empty question is required.", 400, requestId);
+  if (query.length > LIMITS.maxQueryLength) {
+    return jsonError(`Question must be at most ${LIMITS.maxQueryLength} characters.`, 400, requestId);
   }
 
   try {
-    const result = await backendFetch<BackendQueryResponse>("/api/query", {
+    const result = await backendFetch<BackendQueryResponse>(BACKEND_ROUTES.query, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query }),
-      timeoutMs: 120_000,
+      timeoutMs: TIMEOUTS_MS.query,
+      requestId,
     });
-    return Response.json(toQueryView(result));
+    return jsonOk(toQueryView(result), requestId);
   } catch (err) {
-    return toErrorResponse(err);
+    return toErrorResponse(err, requestId, "query");
   }
 }

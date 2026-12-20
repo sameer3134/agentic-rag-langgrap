@@ -1,8 +1,9 @@
 /**
- * Server-side client for the FastAPI service. Server-only: it reads secrets
- * (BACKEND_API_KEY) that must never reach the browser, so only route handlers
- * under app/api/** may import it.
+ * Server-side client for the FastAPI service. Server-only: it attaches the
+ * shared secret, so only route handlers under app/api/** may import it.
  */
+import { API_KEY_HEADER, REQUEST_ID_HEADER } from "../config";
+import { getEnv } from "./env";
 
 export class BackendError extends Error {
   constructor(
@@ -14,23 +15,24 @@ export class BackendError extends Error {
   }
 }
 
-export const DEFAULT_BACKEND_URL = "http://localhost:8000";
-
 export interface BackendRequest {
   method?: "GET" | "POST";
   body?: BodyInit;
   headers?: Record<string, string>;
   timeoutMs: number;
+  /** Forwarded so a request can be traced across BFF and backend logs. */
+  requestId?: string;
 }
 
 export async function backendFetch<T>(path: string, req: BackendRequest): Promise<T> {
-  const base = (process.env.BACKEND_URL || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
+  const { backendUrl, backendApiKey } = getEnv();
   const headers: Record<string, string> = { ...req.headers };
-  if (process.env.BACKEND_API_KEY) headers["X-API-Key"] = process.env.BACKEND_API_KEY;
+  if (backendApiKey) headers[API_KEY_HEADER] = backendApiKey;
+  if (req.requestId) headers[REQUEST_ID_HEADER] = req.requestId;
 
   let res: Response;
   try {
-    res = await fetch(`${base}${path}`, {
+    res = await fetch(`${backendUrl}${path}`, {
       method: req.method ?? "GET",
       body: req.body,
       headers,

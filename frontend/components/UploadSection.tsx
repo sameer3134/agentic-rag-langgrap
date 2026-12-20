@@ -32,8 +32,18 @@ export function UploadSection() {
       <h2>1. Upload PDFs</h2>
       <div
         data-testid="dropzone"
+        role="button"
+        tabIndex={0}
+        aria-busy={busy}
+        aria-label="Upload PDFs: drag and drop files here, or press Enter to browse"
         className={`drop ${dragging ? "drag" : ""}`}
         onClick={() => inputRef.current?.click()}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           setDragging(true);
@@ -56,9 +66,13 @@ export function UploadSection() {
           onChange={(e) => e.target.files && void upload(e.target.files)}
         />
       </div>
-      {error && <p className="error">{error}</p>}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
       {result && (
-        <div className="status">
+        <div className="status" aria-live="polite">
           <StatusList title="Ingested" items={result.ingested} tone="green" />
           <StatusList title="Skipped (already in knowledge base)" items={result.skipped} tone="yellow" />
           <StatusList title="Failed" items={result.failed} tone="red" />

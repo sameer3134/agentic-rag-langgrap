@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { PASS_THRESHOLD, toChunk, toHealthView, toQueryView } from "@/lib/server/views";
+import { PASS_THRESHOLD } from "@/lib/config";
+import { toChunk, toHealthView, toQueryView } from "@/lib/server/views";
 
 const doc = { source: "a.pdf", page: 2, content: "text", score: 0.9, relevant: true, reason: "r" };
 

@@ -51,7 +51,7 @@ Routing (`route_after_grading`, a pure function): any chunk ≥ 0.7 → `generat
 
 `LLM_PROVIDER=openai` (default) is the table above and needs `OPENAI_API_KEY`. Set `LLM_PROVIDER=groq` instead to run without an OpenAI key or any paid account:
 
-- **Chat** (grading, reformulation, generation) runs on [Groq](https://console.groq.com)'s free tier: `llama-3.1-8b-instant` in place of `gpt-4o-mini`, `llama-3.3-70b-versatile` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of `OPENAI_API_KEY`.
+- **Chat** (grading, reformulation, generation) runs on [Groq](https://console.groq.com)'s free tier: `openai/gpt-oss-20b` in place of `gpt-4o-mini`, `openai/gpt-oss-120b` in place of `gpt-4o`. Set `GROQ_API_KEY` instead of `OPENAI_API_KEY`. (Groq's free-tier model lineup changes over time — if either model stops working, check `GET https://api.groq.com/openai/v1/models` with your key and update `GROQ_GRADER_MODEL`/`GROQ_GENERATOR_MODEL` in `backend/config.py`.)
 - **Embeddings** run locally via `sentence-transformers/all-MiniLM-L6-v2` — Groq has no embeddings API, and this needs no key or network call after the model is first downloaded.
 - Install the extra dependencies first: `pip install -r backend/requirements-groq.txt`. This pulls in a CPU build of PyTorch (~1 GB download) and uses real memory at runtime — don't enable it on a small instance (e.g. Render's free 512 MB plan) without checking it fits.
 - A Chroma collection's vectors are tied to the embedding model that created them. **Don't switch `LLM_PROVIDER` on a workspace that already has ingested documents** — re-ingest them, or similarity search returns nonsense.

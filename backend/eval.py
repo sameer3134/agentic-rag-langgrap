@@ -124,17 +124,17 @@ def load_or_generate_golden_dataset() -> list[dict]:
     from ragas.testset import TestsetGenerator
     from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
+    # Ragas 0.2 API: one LLM + one embedding model (0.1 used generator/critic LLMs).
     generator = TestsetGenerator.from_langchain(
-        generator_llm=ChatOpenAI(model="gpt-4o"),
-        critic_llm=ChatOpenAI(model="gpt-4o"),
-        embeddings=OpenAIEmbeddings(model="text-embedding-3-small"),
+        llm=ChatOpenAI(model="gpt-4o"),
+        embedding_model=OpenAIEmbeddings(model="text-embedding-3-small"),
     )
     testset = generator.generate_with_langchain_docs(
-        docs, test_size=GOLDEN_DATASET_SIZE
+        docs, testset_size=GOLDEN_DATASET_SIZE
     )
     dataset_rows = [
-        {"question": row.question, "ground_truth": row.ground_truth}
-        for row in testset.test_data
+        {"question": row["user_input"], "ground_truth": row["reference"]}
+        for row in testset.to_list()
     ]
 
     GOLDEN_DATASET_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -248,11 +248,19 @@ def run_evaluation(rows: list[dict]) -> dict[str, float]:
     )
 
     return {
-        "Faithfulness": float(result["faithfulness"]),
-        "Context Recall": float(result["context_recall"]),
-        "Answer Relevancy": float(result["answer_relevancy"]),
-        "Context Precision": float(result["context_precision"]),
+        "Faithfulness": _mean_score(result["faithfulness"]),
+        "Context Recall": _mean_score(result["context_recall"]),
+        "Answer Relevancy": _mean_score(result["answer_relevancy"]),
+        "Context Precision": _mean_score(result["context_precision"]),
     }
+
+
+def _mean_score(values: list[float]) -> float:
+    """Average per-question scores, ignoring NaN (Ragas yields NaN for failed samples)."""
+    valid = [v for v in values if v == v]  # NaN != NaN
+    if not valid:
+        raise RuntimeError("Ragas returned no valid scores for a metric")
+    return sum(valid) / len(valid)
 
 
 # ---------------------------------------------------------------------------

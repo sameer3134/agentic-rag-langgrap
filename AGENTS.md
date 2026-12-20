@@ -101,7 +101,7 @@ Don't change these without updating the PRD and tests:
 
 - Only the latest `reformulated_query` is kept in state, so the debug panel shows original → latest, not every intermediate reformulation.
 
-- The Ragas calls in `eval.py` target the 0.2 API (`SingleTurnSample`) and were never run here; treat the script as unverified.
+- `eval.py` targets the Ragas **0.2** API (`requirements-eval.txt` pins `ragas==0.2.*`). Its call shapes were checked against real ragas 0.2.15 in a clean venv with the backend's pins and are pinned by `tests/test_eval_ragas.py`, but it has **never run end to end** (needs a funded OpenAI key and an ingested workspace).
 - The PRD asks for `GradeResult.score` and `reason` as **Phoenix span attributes**. Only auto-instrumentation is in place, so this is not done explicitly yet.
 - `.gitignore` already covers `backend/chroma_db/`, `backend/phoenix_traces/`, `backend/data/golden_dataset.json`, `.env*` and uploads. Never commit these.
 - Frontend vitest runs with `coverage.all: false` because Windows reports files under two drive-letter casings and produces phantom 0% rows. Every source file is imported by a test; keep it that way.

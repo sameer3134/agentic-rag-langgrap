@@ -1,23 +1,38 @@
 """LangGraph node functions for the CRAG pipeline."""
 from __future__ import annotations
 
-import os
-from typing import Any
+from functools import lru_cache
 
-from dotenv import load_dotenv
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_community.vectorstores import Chroma
 from pydantic import BaseModel, Field
 
+from config import (
+    CHROMA_COLLECTION,
+    EMBEDDING_MODEL,
+    GENERATOR_MODEL,
+    GRADE_THRESHOLD,
+    GRADER_MODEL,
+    LLM_MAX_RETRIES,
+    LLM_TIMEOUT_SECONDS,
+    MAX_ITERATIONS,
+    RETRIEVAL_TOP_K,
+    get_settings,
+)
 from graph.state import CRAGState, GradeResult
 
-load_dotenv()
+CHROMA_PERSIST_DIR = get_settings().chroma_persist_dir
 
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
-CHROMA_COLLECTION = "crag_corpus"
-GRADE_THRESHOLD = 0.7
-MAX_ITERATIONS = 2
+
+def _llm(model: str) -> ChatOpenAI:
+    """Chat model with bounded latency: a hung OpenAI call must not hang a request."""
+    return ChatOpenAI(
+        model=model,
+        temperature=0,
+        timeout=LLM_TIMEOUT_SECONDS,
+        max_retries=LLM_MAX_RETRIES,
+    )
 
 
 class GradeOutput(BaseModel):
@@ -28,9 +43,10 @@ class GradeOutput(BaseModel):
     reason: str = Field(description="Brief explanation of the relevance decision")
 
 
+@lru_cache(maxsize=1)
 def _get_retriever():
-    """Return a Chroma vectorstore for the crag_corpus collection."""
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+    """Return the (process-wide, cached) Chroma vectorstore for the crag_corpus collection."""
+    embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
     vectorstore = Chroma(
         collection_name=CHROMA_COLLECTION,
         embedding_function=embeddings,
@@ -48,7 +64,7 @@ def retrieve(state: CRAGState) -> dict:
     """
     active_query = state.get("reformulated_query") or state["query"]
     vectorstore = _get_retriever()
-    docs = vectorstore.similarity_search(active_query, k=5)
+    docs = vectorstore.similarity_search(active_query, k=RETRIEVAL_TOP_K)
     return {"retrieved_docs": docs}
 
 
@@ -63,7 +79,7 @@ def grade_documents(state: CRAGState) -> dict:
     active_query = state.get("reformulated_query") or state["query"]
     docs: list[Document] = state["retrieved_docs"]
 
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    llm = _llm(GRADER_MODEL)
     grader = llm.with_structured_output(GradeOutput)
 
     grade_results: list[GradeResult] = []
@@ -104,7 +120,7 @@ def reformulate_query(state: CRAGState) -> dict:
     else:
         reason = ""
 
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    llm = _llm(GRADER_MODEL)
     prompt = (
         f"Original query: {original_query}\n"
         f"Reason the documents were not relevant: {reason}\n"
@@ -142,7 +158,7 @@ def generate(state: CRAGState) -> dict:
     context = "\n\n".join(doc.page_content for doc in passing_docs)
     active_query = state.get("reformulated_query") or state["query"]
 
-    llm = ChatOpenAI(model="gpt-4o", temperature=0)
+    llm = _llm(GENERATOR_MODEL)
     prompt = (
         f"You are a helpful assistant. Answer the question using only the provided context. "
         f"If the context does not contain the answer, say so.\n\n"

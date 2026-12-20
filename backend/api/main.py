@@ -1,36 +1,47 @@
 """FastAPI backend for the agentic CRAG pipeline.
 
 This service is internal: only the Next.js BFF calls it. If BACKEND_API_KEY is
-set, every /api request must carry a matching X-API-Key header.
+set, every /api request must carry a matching X-API-Key header (required in
+production, see config.validate_for_runtime).
 
 Endpoints:
-    GET  /api/health   liveness + Phoenix URL
+    GET  /healthz      public liveness probe (no auth; for orchestrators)
+    GET  /api/health   authenticated health + Phoenix URL
     POST /api/ingest   multipart PDF upload -> IngestResult
     POST /api/query    {"query": str} -> answer + debug trace
 
-Run:  uvicorn app:app --reload --port 8000
+Run:  uvicorn app:app --port 8000   (single worker: Phoenix runs in-process)
 """
 from __future__ import annotations
 
 import hmac
+import logging
 import os
+import re
+import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from config import (
+    MAX_FILENAME_LENGTH,
+    MAX_QUERY_LENGTH,
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
+    get_settings,
+    validate_for_runtime,
+)
 from graph.graph import build_graph
 from ingest import ingest_pdfs
 
-load_dotenv()
-
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "data/uploads"))
-PHOENIX_PORT = int(os.getenv("PHOENIX_PORT", "6006"))
+logger = logging.getLogger("crag.api")
 
 _graph: Any = None
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_CHUNK = 1024 * 1024
 
 
 def get_graph() -> Any:
@@ -43,30 +54,56 @@ def get_graph() -> Any:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # Imported lazily so importing this module doesn't pull in Phoenix.
-    from observability import setup_observability
+    settings = get_settings()
+    logging.basicConfig(
+        level=settings.log_level,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    validate_for_runtime(settings)  # fail fast on a misconfigured production deploy
+    if settings.enable_observability:
+        # Imported lazily so importing this module doesn't pull in Phoenix.
+        from observability import setup_observability
 
-    setup_observability()
+        setup_observability()
     get_graph()
+    logger.info("backend ready (env=%s)", settings.environment)
     yield
 
 
 def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
     """Reject requests lacking the BFF shared secret. No-op if none is configured."""
-    expected = os.getenv("BACKEND_API_KEY")
+    expected = get_settings().backend_api_key
     if expected and not hmac.compare_digest(x_api_key or "", expected):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
+_docs_enabled = not get_settings().is_production
 app = FastAPI(
     title="Agentic CRAG Pipeline",
     lifespan=lifespan,
-    dependencies=[Depends(require_api_key)],
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
+api = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
 
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    """Propagate the BFF's X-Request-ID (or mint one) and echo it on the response."""
+    incoming = request.headers.get("x-request-id", "")
+    request_id = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+# --------------------------------------------------------------------------- #
+# Models
+# --------------------------------------------------------------------------- #
 class QueryRequest(BaseModel):
-    query: str = Field(min_length=1)
+    query: str = Field(min_length=1, max_length=MAX_QUERY_LENGTH)
 
 
 class IngestResponse(BaseModel):
@@ -92,26 +129,78 @@ class QueryResponse(BaseModel):
     documents: list[GradedDocument]
 
 
-@app.get("/api/health")
+# --------------------------------------------------------------------------- #
+# Upload helpers
+# --------------------------------------------------------------------------- #
+class _Rejected(Exception):
+    """A single file was refused; reported in `failed`, the batch continues."""
+
+
+def _safe_filename(raw: str | None) -> str:
+    """Basename only (either path separator), no control characters, bounded length."""
+    name = PureWindowsPath(raw or "").name
+    name = "".join(ch for ch in name if ch.isprintable()).strip()
+    return name[:MAX_FILENAME_LENGTH]
+
+
+def _save_upload(upload: UploadFile, dest: Path) -> None:
+    """Stream to a temp file, enforce size and PDF magic bytes, then atomically move."""
+    tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.tmp")
+    size = 0
+    head = b""
+    try:
+        with tmp.open("wb") as out:
+            while chunk := upload.file.read(_CHUNK):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise _Rejected(f"larger than {MAX_UPLOAD_BYTES / (1024 * 1024):g} MB")
+                if len(head) < 5:
+                    head = (head + chunk)[:5]
+                out.write(chunk)
+        if head != b"%PDF-":
+            raise _Rejected("not a valid PDF")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+@app.get("/healthz", include_in_schema=False)
+def healthz() -> dict:
+    """Liveness only: no auth, no dependencies, safe for container probes."""
+    return {"status": "ok"}
+
+
+@api.get("/health")
 def health() -> dict:
-    return {"status": "ok", "phoenix_url": f"http://localhost:{PHOENIX_PORT}"}
+    return {"status": "ok", "phoenix_url": get_settings().phoenix_public_url}
 
 
-@app.post("/api/ingest", response_model=IngestResponse)
+@api.post("/ingest", response_model=IngestResponse)
 def ingest(files: list[UploadFile] = File(...)) -> IngestResponse:
-    """Persist uploaded PDFs to data/uploads/ then ingest them."""
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    """Persist uploaded PDFs to the upload dir, then ingest them."""
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=400, detail=f"at most {MAX_UPLOAD_FILES} files per request")
+
+    upload_dir = get_settings().upload_dir
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
     saved: list[Path] = []
     rejected: list[str] = []
     for upload in files:
-        name = Path(upload.filename or "").name  # strip any client-supplied path
+        name = _safe_filename(upload.filename)
+        label = name or "(unnamed)"
         if not name.lower().endswith(".pdf"):
-            rejected.append(f"{name or '(unnamed)'}: not a PDF")
+            rejected.append(f"{label}: not a PDF")
             continue
-        dest = UPLOAD_DIR / name
-        dest.write_bytes(upload.file.read())
-        saved.append(dest)
+        try:
+            _save_upload(upload, upload_dir / name)
+        except _Rejected as exc:
+            rejected.append(f"{name}: {exc}")
+            continue
+        saved.append(upload_dir / name)
 
     result = ingest_pdfs(saved) if saved else None
     return IngestResponse(
@@ -121,8 +210,8 @@ def ingest(files: list[UploadFile] = File(...)) -> IngestResponse:
     )
 
 
-@app.post("/api/query", response_model=QueryResponse)
-def query(body: QueryRequest) -> QueryResponse:
+@api.post("/query", response_model=QueryResponse)
+def query(body: QueryRequest, request: Request) -> QueryResponse:
     """Run the CRAG graph. Each call is stateless."""
     text = body.query.strip()
     if not text:
@@ -139,8 +228,13 @@ def query(body: QueryRequest) -> QueryResponse:
                 "iteration_count": 0,
             }
         )
-    except Exception as exc:  # surface pipeline failures to the client
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:
+        request_id = request.state.request_id
+        # Full detail goes to the logs only; clients get a reference, never internals.
+        logger.exception("query failed request_id=%s", request_id)
+        raise HTTPException(
+            status_code=500, detail=f"The query could not be completed (ref {request_id})."
+        ) from exc
 
     grades = state.get("grade_results", [])
     documents: list[GradedDocument] = []
@@ -164,3 +258,6 @@ def query(body: QueryRequest) -> QueryResponse:
         iteration_count=state.get("iteration_count", 0),
         documents=documents,
     )
+
+
+app.include_router(api)

@@ -3,21 +3,14 @@
 Public API:
     ingest_pdfs(file_paths: list[Path]) -> IngestResult
 
-Environment variables:
-    OPENAI_API_KEY      — required for embeddings
-    CHROMA_PERSIST_DIR  — path to Chroma persistence directory (default: ./chroma_db)
+Configuration (OPENAI_API_KEY, CHROMA_PERSIST_DIR, chunking) lives in config.py.
 """
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from dotenv import load_dotenv
-
-load_dotenv()
 
 from langchain_openai import OpenAIEmbeddings
 from langchain_community.vectorstores import Chroma
@@ -25,8 +18,15 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
-CHROMA_COLLECTION = "crag_corpus"
+from config import (
+    CHROMA_COLLECTION,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    EMBEDDING_MODEL,
+    get_settings,
+)
+
+CHROMA_PERSIST_DIR = get_settings().chroma_persist_dir
 
 
 @dataclass
@@ -76,8 +76,8 @@ def _chunk_pdf(file_path: Path, sha256_hex: str) -> list[Document]:
     """
     reader = PdfReader(str(file_path))
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=200,
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
         separators=["\n\n", "\n", " ", ""],
     )
 
@@ -101,7 +101,7 @@ def _chunk_pdf(file_path: Path, sha256_hex: str) -> list[Document]:
 
 def _get_vectorstore() -> Chroma:
     """Return (or create) the persistent Chroma vector store."""
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+    embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
     return Chroma(
         collection_name=CHROMA_COLLECTION,
         embedding_function=embeddings,

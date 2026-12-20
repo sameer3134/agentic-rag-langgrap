@@ -404,8 +404,12 @@ class TestGetRetriever:
     def test_builds_chroma_store_for_crag_corpus(self):
         import graph.nodes as nodes
 
+        nodes._get_retriever.cache_clear()
         with patch.object(nodes, "OpenAIEmbeddings") as emb, patch.object(nodes, "Chroma") as chroma:
             store = nodes._get_retriever()
+            assert nodes._get_retriever() is store  # cached: built once per process
+            chroma.assert_called_once()
+        nodes._get_retriever.cache_clear()
 
         emb.assert_called_once_with(model="text-embedding-3-small")
         kwargs = chroma.call_args.kwargs
@@ -454,3 +458,28 @@ class TestGenerateGuard:
 
         llm_cls.assert_not_called()
         assert out == {"final_answer": "Unable to generate answer: no relevant context."}
+
+
+class TestLlmFactory:
+    def test_llm_is_bounded_by_timeout_and_retries(self):
+        import graph.nodes as nodes
+        from config import LLM_MAX_RETRIES, LLM_TIMEOUT_SECONDS
+
+        with patch.object(nodes, "ChatOpenAI") as chat:
+            nodes._llm("gpt-4o-mini")
+
+        chat.assert_called_once_with(
+            model="gpt-4o-mini", temperature=0,
+            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES,
+        )
+
+    def test_retrieve_uses_configured_top_k(self):
+        import graph.nodes as nodes
+        from config import RETRIEVAL_TOP_K
+
+        store = MagicMock()
+        store.similarity_search.return_value = []
+        with patch.object(nodes, "_get_retriever", return_value=store):
+            nodes.retrieve(_make_state(reformulated_query="rewritten"))
+
+        store.similarity_search.assert_called_once_with("rewritten", k=RETRIEVAL_TOP_K)

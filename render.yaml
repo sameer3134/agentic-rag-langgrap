@@ -1,0 +1,73 @@
+# Render Blueprint: free-tier deploy of the two app services.
+#
+# Free-tier trade-offs (read before using for anything real):
+#   * No persistent disk: Chroma data and uploads are lost on every restart,
+#     redeploy and idle spin-down. Users must re-upload their PDFs.
+#   * Instances spin down after ~15 min idle; the first request takes ~50 s.
+#   * Phoenix (tracing) runs as a third free service with ephemeral storage:
+#     traces are lost on restart/idle spin-down, and 512 MB may be tight. Its UI
+#     is PUBLIC with auth disabled and traces contain questions and document
+#     excerpts: treat this as a demo setup. Phoenix Cloud was retired.
+#   * 512 MB RAM per service.
+# For durable data, move the backend to a paid plan and attach a disk at
+# /app/state.
+services:
+  - type: web
+    name: crag-phoenix
+    runtime: image
+    plan: free
+    image:
+      url: docker.io/arizephoenix/phoenix:version-23.2.0
+    envVars:
+      - key: PORT
+        value: "6006"
+      - key: PHOENIX_PORT
+        value: "6006"
+      - key: PHOENIX_WORKING_DIR
+        value: /tmp/phoenix
+      # Phoenix >=9 enables auth by default and rejects unauthenticated OTLP.
+      - key: PHOENIX_ENABLE_AUTH
+        value: "false"
+
+  - type: web
+    name: crag-backend
+    runtime: docker
+    plan: free
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: APP_ENV
+        value: production
+      # Public URL of crag-phoenix (set in the dashboard after it exists):
+      #   PHOENIX_COLLECTOR_ENDPOINT = https://<crag-phoenix host>/v1/traces
+      #   PHOENIX_PUBLIC_URL         = https://<crag-phoenix host>
+      - key: PHOENIX_COLLECTOR_ENDPOINT
+        sync: false
+      - key: PHOENIX_PUBLIC_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false # enter in the Render dashboard
+      - key: BACKEND_API_KEY
+        generateValue: true # 32+ chars; the frontend reads it via fromService
+
+  - type: web
+    name: crag-frontend
+    runtime: docker
+    plan: free
+    dockerContext: .
+    dockerfilePath: ./frontend/Dockerfile
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: NODE_ENV
+        value: production
+      - key: BACKEND_URL
+        sync: false # https://crag-backend.onrender.com (the backend's public URL)
+      - key: BACKEND_API_KEY # copied from the backend's generated key
+        fromService:
+          type: web
+          name: crag-backend
+          envVarKey: BACKEND_API_KEY

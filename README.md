@@ -178,11 +178,41 @@ Operational notes:
 - Chroma is a local persistent store, so run **one backend container** (or move to a hosted vector DB before scaling out). Compiled graphs are cached per workspace in a bounded LRU.
 - The `arizephoenix/phoenix:latest` image tag is unpinned; pin a version for reproducible deploys.
 - Terminate TLS in front of the frontend (the HSTS header assumes HTTPS).
-- The Docker images have not been built in CI yet; see "Known limitations".
+- The images were built and run locally and browser-tested (see `QA-REPORT.md`) but are not built in CI yet.
+- `PHOENIX_ENABLE_AUTH=false` is set in compose (current Phoenix images enable auth by default and reject the backend's unauthenticated trace export). Keep the Phoenix UI off the public internet while auth is off.
+
+### Free deploy on Render
+
+`render.yaml` is a Blueprint that deploys three services on Render's free plan.
+
+| Service | URL | Purpose |
+|---|---|---|
+| `crag-frontend` | https://crag-frontend.onrender.com | The UI and the BFF. This is the only URL users need. |
+| `crag-backend` | https://crag-backend-n060.onrender.com | FastAPI + LangGraph. Every `/api` call needs the shared `X-API-Key`, and `/docs` is off. |
+| `crag-phoenix` | https://crag-phoenix.onrender.com | Phoenix trace UI (pinned image `arizephoenix/phoenix:version-23.2.0`). The "Phoenix traces" link in the app opens it. |
+
+The backend URL has a random suffix because Render adds one when the plain name is taken. Yours may differ, so read it from the service page.
+
+**Deploy steps**
+
+1. Render dashboard → New → Blueprint → select this repo and branch.
+2. Enter `OPENAI_API_KEY` on the backend and the backend's public URL as `BACKEND_URL` on the frontend. The generated `BACKEND_API_KEY` is shared with the frontend automatically.
+3. After the first deploy, open the backend's Environment settings and add `PHOENIX_COLLECTOR_ENDPOINT` = `https://<phoenix host>/v1/traces` and `PHOENIX_PUBLIC_URL` = `https://<phoenix host>`.
+
+**Phoenix on the free tier: what happens on restart**
+
+- **Traces are not kept.** The free plan has no disk, so Phoenix stores its data in `/tmp`. Every restart, redeploy and idle spin-down starts it empty. Render spins free services down after about 15 minutes without traffic, so expect to lose traces often. Export anything you need to keep first.
+- **Cold starts.** After a spin-down the first request takes about 50 seconds for each service.
+- **Trace endpoint is unauthenticated, and the UI is public.** Phoenix auth is off (`PHOENIX_ENABLE_AUTH=false`) because current Phoenix images enable auth by default and reject the backend's unauthenticated trace export. Anyone with the URL can read traces, which include users' questions and document excerpts. Treat this as a demo setup. Do not use real or sensitive documents.
+- **Health checks add noise.** Render's probes of `/healthz` show up as spans in the `crag-pipeline` project.
+- **Tight memory.** Each free service has 512 MB of RAM. If Phoenix restarts on its own, check its logs for out-of-memory kills.
+- **Phoenix Cloud no longer exists.** It was retired, so there is no free hosted option. Arize AX would need different credentials and a code change.
+
+**Other free-tier limits.** The backend also has no disk, so uploaded PDFs and the Chroma index are lost on restart, redeploy and idle spin-down, and users must re-upload. For anything durable, use a paid plan with a disk (`/app/state` for the backend, a disk for Phoenix) and turn Phoenix auth on. Vercel and Netlify cannot host the backend (no persistent disk), and Vercel's ~4.5 MB request-body limit conflicts with the 25 MB upload limit.
 
 ## Testing
 
-Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 116 tests, frontend 102). `backend/eval.py` is excluded from the backend gate (see below). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
+Both services enforce a **95% coverage gate**: the test command fails below it. Current coverage is 100% on both (backend 117 tests, frontend 102). `backend/eval.py` is excluded from the backend gate (see below). Tests mock LLMs, embeddings, Phoenix and HTTP, so no API key or network is needed.
 
 ```bash
 npm test                  # backend (pytest + coverage) then frontend (vitest + coverage)
@@ -197,7 +227,6 @@ npm run build             # next build
 
 ## Known limitations
 
-- **Docker images are unverified.** The Dockerfiles and compose file were validated (`docker compose config`, and the standalone output layout was checked), but the daemon was unavailable, so the images have not been built or run, and the Phoenix image has not been started.
 - Identity is a name, not a login (see Workspaces).
 - `eval.py` is excluded from the coverage gate and its Ragas calls have not been run: it targets the Ragas 0.2 API (`SingleTurnSample`) while `requirements-eval.txt` is unpinned and the environment tested here had 0.1.
 - Grading calls run sequentially (5 LLM calls per attempt). Parallelising them needs context-propagating batching to keep Phoenix spans attached, so it was left out.

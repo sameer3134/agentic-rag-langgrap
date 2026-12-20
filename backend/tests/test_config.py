@@ -156,8 +156,8 @@ def test_static_constants_match_the_spec():
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
     assert config.LLM_PROVIDERS == ("openai", "groq")
     assert config.GROQ_MODEL_MAP == {
-        "gpt-4o-mini": "llama-3.1-8b-instant",
-        "gpt-4o": "llama-3.3-70b-versatile",
+        "gpt-4o-mini": "openai/gpt-oss-20b",
+        "gpt-4o": "openai/gpt-oss-120b",
     }
     assert config.COLLECTION_PREFIX == "crag_"
     assert config.MAX_USER_NAME_LENGTH == 64

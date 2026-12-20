@@ -37,8 +37,8 @@ GENERATOR_MODEL = "gpt-4o"
 # embeddings for a local sentence-transformers model, since Groq has no
 # embeddings API — no OpenAI key needed in that mode.
 LLM_PROVIDERS = ("openai", "groq")
-GROQ_GRADER_MODEL = "llama-3.1-8b-instant"
-GROQ_GENERATOR_MODEL = "llama-3.3-70b-versatile"
+GROQ_GRADER_MODEL = "openai/gpt-oss-20b"
+GROQ_GENERATOR_MODEL = "openai/gpt-oss-120b"
 GROQ_MODEL_MAP = {GRADER_MODEL: GROQ_GRADER_MODEL, GENERATOR_MODEL: GROQ_GENERATOR_MODEL}
 LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 

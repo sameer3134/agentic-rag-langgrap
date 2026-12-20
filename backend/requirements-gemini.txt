@@ -4,5 +4,7 @@
 #
 #   pip install -r requirements-gemini.txt
 #
-# Checked against this repo's langchain==0.3.* pin in a clean venv: no conflicts.
-langchain-google-genai
+# Pinned: unpinned installs a langchain-google-genai that requires
+# langchain-core>=1.7, incompatible with this repo's langchain==0.3.* pin.
+# Checked against this repo's pins in a clean venv, and with a real embedding call.
+langchain-google-genai<3

@@ -56,7 +56,7 @@ GROQ_MODEL_MAP = {GRADER_MODEL: GROQ_GRADER_MODEL, GENERATOR_MODEL: GROQ_GENERAT
 # stored vectors won't match a differently-embedded query.
 EMBEDDING_PROVIDERS = ("openai", "local", "gemini")
 LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-GEMINI_EMBEDDING_MODEL = "models/text-embedding-004"
+GEMINI_EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 GRADE_THRESHOLD = 0.7  # a chunk passes iff score >= this
 MAX_ITERATIONS = 2  # reformulation attempts before `not_found`

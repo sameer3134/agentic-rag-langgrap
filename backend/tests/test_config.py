@@ -217,7 +217,7 @@ def test_static_constants_match_the_spec():
     assert config.EMBEDDING_MODEL == "text-embedding-3-small"
     assert config.LLM_PROVIDERS == ("openai", "groq")
     assert config.EMBEDDING_PROVIDERS == ("openai", "local", "gemini")
-    assert config.GEMINI_EMBEDDING_MODEL == "models/text-embedding-004"
+    assert config.GEMINI_EMBEDDING_MODEL == "models/gemini-embedding-001"
     assert config.GROQ_MODEL_MAP == {
         "gpt-4o-mini": "openai/gpt-oss-20b",
         "gpt-4o": "openai/gpt-oss-120b",

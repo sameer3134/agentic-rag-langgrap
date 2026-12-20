@@ -1,0 +1,17 @@
+{
+  "name": "agentic-crag-pipeline",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Agentic CRAG pipeline: FastAPI backend + Next.js BFF frontend",
+  "workspaces": ["frontend"],
+  "scripts": {
+    "setup:backend": "pip install -r backend/requirements-dev.txt",
+    "dev:backend": "cd backend && python -m uvicorn app:app --reload --port 8000",
+    "dev:frontend": "npm run dev -w frontend",
+    "build": "npm run build -w frontend",
+    "typecheck": "npm run typecheck -w frontend",
+    "test": "npm run test:backend && npm run test:frontend",
+    "test:backend": "cd backend && python -m pytest",
+    "test:frontend": "npm run test:coverage -w frontend"
+  }
+}

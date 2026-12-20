@@ -1,0 +1,123 @@
+"""Settings parsing and production validation."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import config
+from config import ConfigError, get_settings, validate_for_runtime
+
+ENV_NAMES = (
+    "APP_ENV", "OPENAI_API_KEY", "BACKEND_API_KEY", "CHROMA_PERSIST_DIR", "UPLOAD_DIR",
+    "PHOENIX_PORT", "PHOENIX_PUBLIC_URL", "PHOENIX_COLLECTOR_ENDPOINT", "ENABLE_OBSERVABILITY", "LOG_LEVEL",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_defaults():
+    s = get_settings()
+    assert s.environment == "development" and not s.is_production
+    assert s.chroma_persist_dir == "./chroma_db"
+    assert s.upload_dir == Path("data/uploads")
+    assert s.phoenix_port == 6006
+    assert s.phoenix_public_url == "http://localhost:6006"
+    assert s.phoenix_collector_endpoint == "http://localhost:6006/v1/traces"
+    assert s.enable_observability is True
+    assert s.log_level == "INFO"
+    assert s.openai_api_key is None and s.backend_api_key is None
+
+
+def test_reads_environment(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "Production")
+    monkeypatch.setenv("OPENAI_API_KEY", " sk-x ")
+    monkeypatch.setenv("CHROMA_PERSIST_DIR", "/data/chroma")
+    monkeypatch.setenv("UPLOAD_DIR", "/data/up")
+    monkeypatch.setenv("PHOENIX_PORT", "7000")
+    monkeypatch.setenv("LOG_LEVEL", "debug")
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "off")
+    monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://phoenix:6006/v1/traces")
+    s = get_settings()
+    assert s.phoenix_collector_endpoint == "http://phoenix:6006/v1/traces"
+    assert s.is_production
+    assert s.openai_api_key == "sk-x"
+    assert s.chroma_persist_dir == "/data/chroma"
+    assert s.upload_dir == Path("/data/up")
+    assert s.phoenix_port == 7000 and s.phoenix_public_url == "http://localhost:7000"
+    assert s.log_level == "DEBUG"
+    assert s.enable_observability is False
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_bool_true_values(monkeypatch, value):
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", value)
+    assert get_settings().enable_observability is True
+
+
+def test_blank_values_are_treated_as_unset(monkeypatch):
+    monkeypatch.setenv("PHOENIX_PORT", "  ")
+    monkeypatch.setenv("BACKEND_API_KEY", "")
+    s = get_settings()
+    assert s.phoenix_port == 6006 and s.backend_api_key is None
+
+
+def test_reports_every_invalid_value_at_once(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("PHOENIX_PORT", "99999")
+    monkeypatch.setenv("LOG_LEVEL", "LOUD")
+    monkeypatch.setenv("ENABLE_OBSERVABILITY", "maybe")
+    with pytest.raises(ConfigError) as exc:
+        get_settings()
+    message = str(exc.value)
+    for fragment in ("APP_ENV", "PHOENIX_PORT", "LOG_LEVEL", "ENABLE_OBSERVABILITY"):
+        assert fragment in message
+
+
+def test_non_numeric_port_rejected(monkeypatch):
+    monkeypatch.setenv("PHOENIX_PORT", "abc")
+    with pytest.raises(ConfigError, match="PHOENIX_PORT"):
+        get_settings()
+
+
+def test_development_does_not_require_secrets():
+    validate_for_runtime(get_settings())  # no raise
+
+
+def test_production_requires_both_secrets(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(ConfigError) as exc:
+        validate_for_runtime(get_settings())
+    assert "OPENAI_API_KEY is required" in str(exc.value)
+    assert "BACKEND_API_KEY is required" in str(exc.value)
+
+
+def test_production_rejects_short_api_key(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "short")
+    with pytest.raises(ConfigError, match="at least 16 characters"):
+        validate_for_runtime(get_settings())
+
+
+def test_production_accepts_valid_config(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.setenv("BACKEND_API_KEY", "k" * config.MIN_API_KEY_LENGTH)
+    validate_for_runtime(get_settings())
+
+
+def test_static_constants_match_the_spec():
+    """Guards the PRD-defined behaviour against accidental edits."""
+    assert config.GRADE_THRESHOLD == 0.7
+    assert config.MAX_ITERATIONS == 2
+    assert config.RETRIEVAL_TOP_K == 5
+    assert (config.CHUNK_SIZE, config.CHUNK_OVERLAP) == (1000, 200)
+    assert config.GRADER_MODEL == "gpt-4o-mini" and config.GENERATOR_MODEL == "gpt-4o"
+    assert config.EMBEDDING_MODEL == "text-embedding-3-small"
+    assert config.COLLECTION_PREFIX == "crag_"
+    assert config.MAX_USER_NAME_LENGTH == 64

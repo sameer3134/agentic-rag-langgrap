@@ -2,455 +2,173 @@
 
 ## 1. Overview
 
-This project is a **production-grade Retrieval-Augmented Generation (RAG) system** built around the **Corrective RAG (CRAG)** pattern. Instead of blindly using retrieved documents to generate an answer, the pipeline grades each retrieved chunk for relevance, self-corrects by reformulating the query when retrieval fails, and only generates an answer when it has sufficient evidence.
+A Retrieval-Augmented Generation system built around the **Corrective RAG (CRAG)** pattern. Instead of passing whatever was retrieved to the generator, the pipeline grades each retrieved chunk for relevance, reformulates the query when nothing passes, and answers only when it has sufficient evidence. When retries are exhausted it says so instead of guessing.
 
-The system supports **multiple users from different devices** with complete document isolation — each user's PDFs are stored in a private vector collection and never mixed with another user's data.
+The system serves **multiple users** with document isolation: each user's PDFs live in a private vector collection and are never mixed with another user's data.
+
+It is one repository with two services: a **FastAPI backend** that owns the pipeline, and a **Next.js frontend** that is both the UI and a **BFF** (backend-for-frontend). The browser never talks to FastAPI.
 
 ---
 
 ## 2. System Architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│                        Browser / Streamlit Cloud                     │
-│                                                                      │
-│   ┌──────────────────────────────────────────────────────────────┐   │
-│   │                   Streamlit UI  (app.py)                     │   │
-│   │                                                              │   │
-│   │  ┌─────────────┐    ┌───────────────┐   ┌───────────────┐   │   │
-│   │  │ Name Modal  │    │  PDF Upload   │   │  Query Box    │   │   │
-│   │  │ (@st.dialog)│    │  + Ingest Btn │   │ (chat_input)  │   │   │
-│   │  └──────┬──────┘    └──────┬────────┘   └──────┬────────┘   │   │
-│   │         │                  │                    │            │   │
-│   │  session_state.            │                    │            │   │
-│   │  collection_name           ▼                    ▼            │   │
-│   └──────────────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────────────┘
-          │                       │                    │
-          │ (slug name)           │ (file paths        │ (query string)
-          │                       │  + collection)     │
-          ▼                       ▼                    ▼
-┌──────────────────┐   ┌──────────────────┐   ┌──────────────────────┐
-│  build_graph()   │   │  ingest_pdfs()   │   │   graph.invoke()     │
-│  graph/graph.py  │   │   ingest.py      │   │  (CRAG state machine)│
-│                  │   │                  │   │                      │
-│  Compiles once   │   │  SHA256 dedup    │   │  retrieve            │
-│  per collection  │   │  pypdf parse     │   │  → grade_documents   │
-│  (@cache_resource│   │  chunk + embed   │   │  → route             │
-│  keyed by name)  │   │  → Chroma write  │   │  → generate /        │
-└──────────────────┘   └──────────────────┘   │    reformulate /     │
-          │                       │            │    not_found         │
-          └──────────┬────────────┘            └──────────────────────┘
-                     │                                    │
-                     ▼                                    │
-          ┌────────────────────────┐                     │
-          │   ChromaDB             │◄────────────────────┘
-          │   (local / persistent) │  (similarity_search per query)
-          │                        │
-          │  crag_alice/           │  ← User A's private collection
-          │  crag_bob/             │  ← User B's private collection
-          │  crag_john_doe/        │  ← User C's private collection
-          └────────────────────────┘
-                     │
-          ┌──────────┴──────────────────────────────────┐
-          │            OpenAI API                        │
-          │  text-embedding-3-small  (ingest + retrieve) │
-          │  gpt-4o-mini             (grade + reformulate│
-          │  gpt-4o                  (generate answer)   │
-          └──────────────────────────────────────────────┘
-                     │
-          ┌──────────┴───────────────┐
-          │   Arize Phoenix           │
-          │   (localhost:6006)        │
-          │   OTLP traces via         │
-          │   LangChain instrumentor  │
-          └───────────────────────────┘
+ Browser
+   │  React UI: name gate, PDF upload, question box, Debug / Trace panel
+   │  calls only its own origin: /api/health, /api/ingest, /api/query
+   ▼
+ Next.js (frontend/)  ── BFF route handlers ─────────────────────────────┐
+   • validates input and limits        • request id, structured logs     │
+   • reshapes responses to view models • safe error mapping, no-store    │
+   • holds BACKEND_URL / BACKEND_API_KEY (server-side only)              │
+   ▼  X-API-Key, X-Request-ID                                            │
+ FastAPI (backend/)                                                      │
+   • /healthz (public)  /api/health  /api/ingest  /api/query             │
+   • user name → Chroma collection crag_{slug}                           │
+   ├── ingest.py ── pypdf → chunks → OpenAI embeddings ─┐                │
+   └── LangGraph CRAG graph (per-user, cached) ─────────┤                │
+                                                        ▼                │
+                                              Chroma (persistent)        │
+                                                                         │
+   LangChain instrumentation ──OTLP──► Phoenix (standalone server) ◄─────┘ UI link
 ```
+
+In the compose stack only the frontend and the Phoenix UI are published; the backend is reachable on the internal network only and requires the shared API key.
 
 ---
 
-## 3. Component Breakdown
+## 3. Components
 
-### 3.1 Streamlit UI (`app.py`)
+### 3.1 Frontend and BFF (`frontend/`)
 
-| Responsibility | Detail |
+- **UI** (`app/page.tsx`, `components/`): a name gate (`UserGate`, remembered in `localStorage`), drag-and-drop upload with ingested / skipped / failed lists, a question box, the answer, and a collapsible Debug / Trace panel (graded chunks, reformulated query, iteration count).
+- **BFF** (`app/api/*/route.ts`): validates the workspace name, question and uploads; calls FastAPI through `lib/server/backend.ts` with a timeout; maps the response to UI view models (`lib/server/views.ts`); converts failures to `{error}` (400/422 pass-through, 502 unreachable or backend fault, 504 timeout) without leaking internals.
+- **Configuration**: static values in `lib/config.ts`, validated environment in `lib/server/env.ts`. Production refuses to start without a 16+ character `BACKEND_API_KEY` (`instrumentation.ts`).
+- **Security headers** (`security-headers.mjs`): CSP with `connect-src 'self'`, no framing, nosniff, HSTS.
+
+### 3.2 Backend HTTP layer (`backend/api/main.py`)
+
+- Constant-time `X-API-Key` check on every `/api` route; public `/healthz` for probes; `/docs` off in production.
+- Request-id middleware (propagated from the BFF), structured logging, 500s return a reference id and log the exception server-side.
+- Uploads are streamed, capped at 25 MB, checked for the `%PDF-` signature, stored per user (`UPLOAD_DIR/crag_{slug}/`) with sanitised names and atomic writes.
+- Compiled graphs are cached per collection in a bounded LRU.
+
+### 3.3 Configuration (`backend/config.py`)
+
+Static product behaviour (models, 0.7 relevance threshold, 2 reformulations, top-5 retrieval, 1000/200 chunking, LLM timeout and retries, input limits) is code. Deploy-specific values come from `get_settings()`, validated once. In production the process refuses to start without `OPENAI_API_KEY` and a 16+ character `BACKEND_API_KEY`.
+
+### 3.4 Ingestion (`backend/ingest.py`)
+
+`ingest_pdfs(paths, collection_name) -> IngestResult(ingested, skipped, failed)`
+
+1. SHA-256 of the raw bytes; if a chunk with that `doc_hash` already exists in the user's collection the file is **skipped** (content-based, survives renames).
+2. `pypdf` page-by-page extraction; blank pages skipped.
+3. `RecursiveCharacterTextSplitter` (1000 chars, 200 overlap); chunks carry `source`, `doc_hash`, 0-based `page`.
+4. `text-embedding-3-small` embeddings stored in Chroma.
+
+A bad file never aborts the batch: it is reported in `failed` with a reason.
+
+### 3.5 CRAG graph (`backend/graph/`)
+
+`make_nodes(collection_name)` builds the five nodes for one user's collection; `build_graph(collection_name)` compiles them. Resources (Chroma, LLM clients) are created lazily on first use, so compiling a graph touches no external service.
+
+```
+retrieve → grade_documents ──route_after_grading──► generate → END
+               ▲                     │ no chunk ≥ 0.7, attempts left
+               │                     ▼
+               └──────── reformulate_query        not_found → END (attempts exhausted)
+```
+
+| Node | Model | Behaviour |
+|---|---|---|
+| `retrieve` | embeddings | top-5 similarity search for the reformulated query if set |
+| `grade_documents` | `gpt-4o-mini` | structured score and reason per chunk; `relevant` is computed in Python |
+| `reformulate_query` | `gpt-4o-mini` | rewrites using the best failed chunk's reason; increments `iteration_count` |
+| `generate` | `gpt-4o` | answers from passing chunks only, citing file and page |
+| `not_found` | none | refusal with the best score and reason |
+
+State (`CRAGState`) is a `TypedDict`; nodes return partial dicts. It carries `user_id` for tracing.
+
+### 3.6 Per-user isolation
+
+```
+"Alice B." ──slugify──► alice_b ──► collection crag_alice_b
+   ├── ingest_pdfs(paths, "crag_alice_b")
+   └── build_graph("crag_alice_b") → retrieve() searches only that collection
+```
+
+Separate Chroma collections give hard isolation at the storage layer, with no risk of a metadata-filter bug leaking data across users (the alternative, a `user_id` filter on one shared collection, was rejected for that reason). Names are normalised in `backend/workspace.py` (`crag_` + slug, at most 50 slug characters). **Isolation is by namespace, not authentication:** anyone who knows a name can use that workspace. Names that slug alike (`Alice B`, `alice_b`) share a workspace, and names with no ASCII letters or digits are rejected.
+
+### 3.7 Observability (`backend/observability.py`)
+
+Traces are exported over **OTLP** to a **standalone Phoenix server** (`PHOENIX_COLLECTOR_ENDPOINT`, default `http://localhost:{PHOENIX_PORT}/v1/traces`; the `phoenix` service in compose). `LangChainInstrumentor` turns every LLM call, retriever call and LangGraph node into a span. Setup is idempotent and best-effort: if Phoenix is unreachable the app logs a warning and runs untraced. `ENABLE_OBSERVABILITY=false` turns it off.
+
+### 3.8 Evaluation (`backend/eval.py`)
+
+Offline Ragas run against **one user's workspace** (`EVAL_USER`): generate about 50 Q&A pairs from that collection (cached in `data/golden_dataset.json`), run the graph on each, score Faithfulness ≥ 0.85, Context Recall ≥ 0.80, Answer Relevancy ≥ 0.80, Context Precision ≥ 0.75. It is a manual, on-demand script excluded from the coverage gate.
+
+---
+
+## 4. Data flow
+
+**Ingest:** browser → `POST /api/ingest` (BFF validates, forwards multipart + user) → FastAPI validates, streams to disk → `ingest_pdfs` → Chroma → `{ingested, skipped, failed}` → UI lists.
+
+**Query:** browser → `POST /api/query {query, user}` → BFF validates → FastAPI → cached per-user graph: retrieve → grade → (generate | reformulate and loop up to 2 times | not_found) → answer plus graded chunks → BFF view model → UI shows the answer with the Debug / Trace panel collapsed.
+
+---
+
+## 5. Deployment
+
+| Mode | How |
 |---|---|
-| **Name modal** | `@st.dialog` shown on every new session. User enters their name → `collection_name = crag_{slugified_name}` stored in `st.session_state`. Nothing else renders until this is set. |
-| **Resource caching** | `@st.cache_resource` keyed on `collection_name` — one compiled graph per user, built once per server process. |
-| **PDF upload** | `st.file_uploader` → saves to `data/uploads/` → calls `ingest_pdfs(paths, collection_name)` on "Ingest" button click. |
-| **Query** | `st.chat_input` → `graph.invoke(initial_state)` → renders `final_answer` + collapsible debug panel. |
-| **Debug panel** | Shows each retrieved document with PASS/FAIL score badge, reformulation history, iteration count. |
-| **Secrets** | `_load_secrets()` loads from `.env` (local) or `st.secrets` (Streamlit Cloud). |
+| Local dev | `npm run dev:backend` (:8000) and `npm run dev:frontend` (:3000); start Phoenix separately if you want traces |
+| Docker | `docker compose up --build`: `phoenix`, `backend` (internal), `frontend` (:3000); state in named volumes |
+
+Health: `GET /healthz` (backend) and the frontend root are used by container health checks. Terminate TLS in front of the frontend.
 
 ---
 
-### 3.2 PDF Ingestion (`ingest.py`)
-
-```
-file_path  ──►  SHA256 hash  ──►  already in Chroma?  ──►  SKIP (skipped[])
-                                         │ no
-                                         ▼
-                               pypdf.PdfReader
-                                         │
-                               page-by-page text extraction
-                                         │
-                               RecursiveCharacterTextSplitter
-                               chunk_size=1000, overlap=200
-                                         │
-                               langchain_chroma.Chroma.add_documents()
-                               metadata: { source, doc_hash, page }
-                                         │
-                                    ingested[]
-```
-
-**Key design decisions:**
-- Dedup is **content-based (SHA256)**, not filename-based. Re-uploading the same file under a different name is still a skip.
-- Each file is processed independently — a corrupt file in a batch does not abort the rest.
-- `IngestResult` returns three lists: `ingested`, `skipped`, `failed` (with reason string).
-- The collection name is a parameter, never hardcoded — this is the isolation boundary.
-
----
-
-### 3.3 CRAG Graph (`graph/graph.py`, `graph/nodes.py`)
-
-The core of the system is a **LangGraph state machine** implementing Corrective RAG.
-
-#### State Schema (`CRAGState`)
-
-```python
-CRAGState = {
-    query:               str,           # original user question
-    reformulated_query:  Optional[str], # rewritten query after failed grading
-    retrieved_docs:      list,          # top-5 Chroma results
-    grade_results:       list,          # GradeResult per doc
-    final_answer:        Optional[str], # populated by generate or not_found
-    iteration_count:     int,           # reformulation attempts so far
-    user_id:             str,           # display name (for tracing)
-}
-```
-
-#### Graph Topology
-
-```
-START
-  │
-  ▼
-retrieve          ← searches user's private Chroma collection (top-5)
-  │
-  ▼
-grade_documents   ← calls gpt-4o-mini once per doc, scores 0.0–1.0
-  │
-  ▼
-route_after_grading  (pure function — no LLM)
-  │
-  ├─── any score ≥ 0.7 ──────────────────► generate ──────────► END
-  │                                          (gpt-4o, passing
-  │                                           docs as context)
-  │
-  ├─── no pass AND iteration_count < 2 ──► reformulate_query
-  │                                          (gpt-4o-mini rewrites
-  │                                           query) ──► retrieve  (loop)
-  │
-  └─── no pass AND iteration_count ≥ 2 ──► not_found ──────────► END
-                                             (structured refusal
-                                              with best score)
-```
-
-#### Node Details
-
-| Node | LLM | Purpose |
-|---|---|---|
-| `retrieve` | — | Embeds query with `text-embedding-3-small`, similarity search top-5 from user's collection |
-| `grade_documents` | `gpt-4o-mini` | One structured-output call per doc, returns `score: float` + `reason: str` |
-| `route_after_grading` | — | Pure Python routing — `score ≥ 0.7` = pass |
-| `reformulate_query` | `gpt-4o-mini` | Rewrites the query using the best-failure reason as a hint |
-| `generate` | `gpt-4o` | Answers the question using only passing docs as context, cites sources |
-| `not_found` | — | Returns structured refusal: `"couldn't find... (best score: X.XX — reason: '...')"` |
-
-#### Lazy Initialisation
-
-All resources (Chroma client, ChatOpenAI instances) are created **lazily on first node call** using `nonlocal` singletons inside `make_nodes()`. Graph compilation is pure Python — no network or disk calls at build time. This prevents version-mismatch TypeErrors on Streamlit Cloud.
-
----
-
-### 3.4 Per-User Isolation Design
-
-```
-User enters "Alice"
-      │
-      ▼
-collection_name = "crag_alice"     ← slugify("Alice")
-      │
-      ├── ingest_pdfs(paths, "crag_alice")  → Chroma collection: crag_alice
-      │
-      └── build_graph("crag_alice")
-              │
-              └── make_nodes("crag_alice")
-                      │
-                      └── Chroma(collection_name="crag_alice", ...)
-                              │
-                              └── retrieve() only searches crag_alice
-```
-
-User "Bob" gets `crag_bob` — a completely separate Chroma collection. Alice's documents are never visible to Bob's queries, and vice versa.
-
-The graph is cached with `@st.cache_resource` keyed on `collection_name`, so each user gets one compiled graph instance that persists for the server's lifetime.
-
----
-
-### 3.5 Observability (`observability.py`)
-
-- Connects to an **Arize Phoenix** server via **OTLP** (`http://localhost:{PHOENIX_PORT}/v1/traces`)
-- Registers the `LangChainInstrumentor` which auto-instruments every LLM call and LangGraph node as named spans
-- Idempotent (`_initialized` guard) — safe to call on every Streamlit rerun
-- Best-effort: all failures are caught and logged as warnings so the app never breaks if Phoenix is unavailable
-
-Traces captured per query:
-- `RETRIEVER` span: query text, k, collection name
-- `LLM` span per `grade_documents` call: prompt, score, reason
-- `LLM` span for `reformulate_query` / `generate`
-- `CHAIN` span per LangGraph node
-
----
-
-### 3.6 Evaluation (`eval.py`)
-
-Offline quality measurement using **Ragas**:
-
-```
-Chroma corpus
-      │
-      ▼
-TestsetGenerator (gpt-4o)
-      │ generates ~50 Q&A pairs
-      ▼
-data/golden_dataset.json   ← cached, not regenerated on subsequent runs
-      │
-      ▼
-graph.invoke() × 50 questions
-      │
-      ▼
-Ragas evaluate()
-      │
-      ▼
-Pass/Fail table
-```
-
-| Metric | Threshold |
-|---|---|
-| Faithfulness | ≥ 0.85 |
-| Context Recall | ≥ 0.80 |
-| Answer Relevancy | ≥ 0.80 |
-| Context Precision | ≥ 0.75 |
-
----
-
-## 4. Technology Stack
-
-| Layer | Technology | Version |
-|---|---|---|
-| **UI** | Streamlit | `≥ 1.38` |
-| **Orchestration** | LangGraph | `0.2.*` |
-| **LLM framework** | LangChain | `0.3.*` |
-| **LLM provider** | OpenAI (`gpt-4o`, `gpt-4o-mini`, `text-embedding-3-small`) | via `langchain-openai 0.2.*` |
-| **Vector store** | ChromaDB (embedded, local-persist) | `≥ 0.4, < 0.6` |
-| **LangChain-Chroma bridge** | langchain-chroma | `≥ 0.1.2` |
-| **PDF parsing** | pypdf | `≥ 4.0` |
-| **Text splitting** | langchain-text-splitters | via `langchain 0.3.*` |
-| **Observability** | Arize Phoenix + OpenInference | optional |
-| **Evaluation** | Ragas | optional |
-| **Config** | python-dotenv | — |
-
----
-
-## 5. Data Flow — End to End
-
-### 5.1 Document Ingestion
-
-```
-1. User opens app
-2. Name modal → "Alice" → collection_name = "crag_alice"
-3. User uploads report.pdf
-4. Clicks "Ingest"
-5. report.pdf saved to data/uploads/report.pdf
-6. ingest_pdfs([Path("data/uploads/report.pdf")], "crag_alice")
-7. SHA256(report.pdf bytes) computed
-8. Chroma checked: hash not found → proceed
-9. pypdf extracts text page by page
-10. RecursiveCharacterTextSplitter splits into ~1000-char chunks with 200 overlap
-11. Each chunk embedded: OpenAI text-embedding-3-small → 1536-dim vector
-12. Vectors + metadata (source, doc_hash, page) stored in crag_alice collection
-13. UI: "Ingested: report.pdf"
-```
-
-### 5.2 Query Processing
-
-```
-1. User types: "What are the key findings?"
-2. graph.invoke({ query: "...", ..., user_id: "Alice" })
-
-[Node: retrieve]
-3. "What are the key findings?" → text-embedding-3-small → 1536-dim vector
-4. Chroma crag_alice similarity_search(k=5) → 5 Document chunks
-
-[Node: grade_documents]
-5. For each of 5 docs:
-   gpt-4o-mini(structured) → { score: 0.85, reason: "directly answers..." }
-6. grade_results = [GradeResult × 5]
-
-[route_after_grading]
-7. Any score ≥ 0.7? → Yes (score=0.85) → route to generate
-
-[Node: generate]
-8. Filter docs with score ≥ 0.7 → 3 passing docs
-9. Build context string with [source · page] headers
-10. gpt-4o → "The key findings are... [report.pdf p.3]"
-11. state.final_answer = "The key findings are..."
-
-3. UI renders final_answer + debug panel
-```
-
-### 5.3 Query with Reformulation (no relevant docs found)
-
-```
-[route_after_grading]
-→ No score ≥ 0.7 AND iteration_count=0 → reformulate_query
-
-[Node: reformulate_query]
-→ gpt-4o-mini("Original: What are the key findings? Best fail reason: ...")
-→ reformulated_query = "Summarise the main conclusions of the study"
-→ iteration_count = 1
-
-[Node: retrieve again]
-→ similarity_search with reformulated_query
-
-[Node: grade_documents again]
-→ score=0.82 → passes → generate
-
-  OR if still no pass AND iteration_count=2:
-
-[Node: not_found]
-→ "I couldn't find relevant information. (Best score: 0.41 — reason: '...')"
-```
-
----
-
-## 6. Deployment Architecture
-
-### Local Development
-
-```
-streamlit run app.py
-         │
-         ├── app reads .env for OPENAI_API_KEY, CHROMA_PERSIST_DIR
-         ├── ChromaDB runs embedded in ./chroma_db/
-         └── Phoenix (optional): python -m phoenix.server.main serve
-```
-
-### Streamlit Cloud
-
-```
-GitHub push to master
-      │
-      ▼
-Streamlit Cloud pulls repo
-      │
-      ├── pip install -r requirements.txt
-      ├── reads OPENAI_API_KEY from st.secrets
-      ├── ChromaDB runs embedded in /mount/src/{repo}/chroma_db/
-      └── Phoenix unavailable → observability silently skipped
-```
-
-**Environment variables:**
-
-| Variable | Default | Required |
-|---|---|---|
-| `OPENAI_API_KEY` | — | Yes |
-| `CHROMA_PERSIST_DIR` | `./chroma_db` | No |
-| `PHOENIX_PORT` | `6006` | No |
-
----
-
-## 7. Multi-User Isolation — Design Rationale
-
-The original architecture used a single shared Chroma collection (`crag_corpus`). This meant:
-- User A uploads `finance.pdf` → stored in `crag_corpus`
-- User B uploads `medicine.pdf` → stored in `crag_corpus`
-- User B asks a medical question → might retrieve chunks from `finance.pdf`
-
-**Solution chosen: per-user Chroma collection**
-
-The alternative (metadata filtering with `user_id`) would work but adds query overhead and has a risk of filter bugs leaking cross-user data. Separate collections give hard isolation at the storage layer with zero risk of accidental cross-contamination.
-
-**Naming convention:** `crag_{slugified_name}`
-- "Alice" → `crag_alice`
-- "John Doe" → `crag_john_doe`
-- "Müller" → `crag_m_ller`
-
-**Trade-off:** Multiple Chroma collections use more disk. For the use case (local dev + Streamlit Cloud with small user counts), this is acceptable. A production deployment with thousands of users would use a vector DB with native namespace/tenant support (e.g. Weaviate, Pinecone namespaces, Qdrant collections).
-
----
-
-## 8. Key Design Decisions
+## 6. Key design decisions
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| **State machine** | LangGraph TypedDict state | Simple dict merge contract; no Pydantic mutations breaking node contracts |
-| **Grading model** | `gpt-4o-mini` | Cost-optimised for per-chunk scoring (up to 5 calls per query) |
-| **Generation model** | `gpt-4o` | Quality-optimised; only called once per successful query |
-| **Relevance threshold** | 0.7 | Empirically reasonable; surfaced in UI so users can see why docs passed/failed |
-| **Max reformulations** | 2 | Limits cost; most retrieval failures resolve in 1 reformulation or not at all |
-| **Chunk size** | 1000 chars / 200 overlap | Standard RAG default; balances context richness vs retrieval precision |
-| **Dedup strategy** | SHA256 of raw bytes | Content-based, not filename-based; survives renames |
-| **Lazy node init** | `nonlocal` singletons | Graph compilation is pure Python; no TypeError from package API changes at build time |
-| **User identity** | Name input (no auth) | Lightweight for a portfolio/demo; production would use OAuth/JWT |
+| Service split | FastAPI + Next.js BFF | The backend stays private and secret-bearing; the browser sees one origin and a UI-shaped contract |
+| State machine | LangGraph with `TypedDict` state | Simple dict-merge contract between nodes |
+| Grading model | `gpt-4o-mini` | Cost-optimised for up to 5 calls per attempt |
+| Generation model | `gpt-4o` | Quality-optimised; called once per successful query |
+| Relevance threshold | 0.7 | Surfaced in the UI so users see why chunks passed or failed |
+| Max reformulations | 2 | Bounds cost and latency |
+| Chunking | 1000 chars / 200 overlap | Standard baseline; tune with `eval.py` |
+| Dedup | SHA-256 of bytes | Content-based, not filename-based |
+| Lazy node init | `nonlocal` singletons | Graph compilation never touches external services |
+| Isolation | Collection per user | Hard storage-level separation |
+| Identity | Name only (no auth) | Lightweight; put real auth in front for untrusted users |
+| Config | Static constants in code, env validated once | Product behaviour is reviewed code; deploys only supply secrets and paths |
 
 ---
 
-## 9. File Structure
+## 7. Repository layout
 
 ```
-rag-project-scaffold/
-│
-├── app.py                    # Streamlit UI — entry point
-├── ingest.py                 # PDF ingestion pipeline
-├── observability.py          # Arize Phoenix + LangChain tracing
-├── eval.py                   # Ragas offline evaluation
-│
-├── graph/
-│   ├── state.py              # CRAGState + GradeResult TypedDicts
-│   ├── nodes.py              # make_nodes(collection_name) factory
-│   └── graph.py              # build_graph(collection_name) compiler
-│
-├── tests/
-│   ├── test_ingest.py        # Dedup, chunking, error handling, env config
-│   ├── test_graph.py         # Node unit tests (LLMs mocked)
-│   ├── test_app.py           # UI smoke tests
-│   ├── test_eval.py          # Eval pipeline tests
-│   └── test_observability.py # Observability tests
-│
-├── data/
-│   ├── uploads/              # User-uploaded PDFs (gitignored)
-│   └── golden_dataset.json   # Ragas test set (gitignored, generated on first run)
-│
-├── chroma_db/                # ChromaDB persistent storage (gitignored)
-├── phoenix_traces/           # OpenTelemetry traces (gitignored)
-│
-├── requirements.txt
-├── .env.example
-└── HLD.md                    # This document
+package.json, docker-compose.yml, .env.example     root workspace and stack
+backend/   app.py  config.py  workspace.py  ingest.py  observability.py  eval.py
+           api/main.py   graph/{state,nodes,graph}.py   tests/   Dockerfile
+frontend/  app/{page.tsx,error.tsx,api/*/route.ts}   components/   lib/{config,client,user,types}.ts
+           lib/server/{env,backend,http,logger,boot,views}.ts   security-headers.mjs   tests/   Dockerfile
 ```
 
 ---
 
-## 10. Limitations & Future Improvements
+## 8. Limitations and future work
 
-| Limitation | Potential Fix |
+| Limitation | Potential fix |
 |---|---|
-| User identity is name-only (no auth) | Add OAuth via `streamlit-oauth` or a proper auth layer |
-| No chat history — each query is stateless | Add `messages: list` to `CRAGState`, thread prior Q&A as context |
-| ChromaDB is single-node local | Migrate to a hosted vector DB (Pinecone, Weaviate, Qdrant Cloud) for production |
-| Name lost on page refresh | Persist session via URL query params or a cookie |
-| `eval.py` uses shared `crag_corpus`, not per-user collections | Pass `collection_name` to eval pipeline |
-| No rate limiting or token budget per user | Add per-user usage tracking |
-| No document management UI | Allow users to list and delete their ingested documents |
+| Identity is name-only | Add OAuth/JWT at the BFF and derive the workspace from the session |
+| No chat history; each query is stateless | Add `messages` to `CRAGState` |
+| Single-node Chroma with one collection per user | A hosted vector DB with native tenancy (Pinecone, Qdrant, Weaviate) |
+| Grading calls run sequentially (5 per attempt) | Context-propagating batching so Phoenix spans stay attached |
+| Only the latest reformulated query is kept | Add `reformulation_history` to state |
+| `GradeResult` score and reason are not explicit span attributes | Attach them in `grade_documents` |
+| No rate limiting or per-user budgets | Add at the BFF or a gateway |
+| No document management UI | List and delete a user's documents |
+| `eval.py` Ragas calls target the 0.2 API while the repo pins 0.1 | Reconcile in the evaluation PR |

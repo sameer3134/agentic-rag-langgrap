@@ -1,0 +1,18 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--cov --cov-report=term-missing --cov-fail-under=95"
+
+[tool.coverage.run]
+branch = true
+source = ["."]
+# eval.py is an on-demand CLI that needs live OpenAI and Ragas; its pure logic is
+# unit-tested in test_eval.py but it is excluded from the coverage gate.
+omit = ["tests/*", "eval.py"]
+
+[tool.coverage.report]
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+]

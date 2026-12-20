@@ -1,0 +1,18 @@
+# --- pipeline ---
+langchain==0.3.*
+langgraph==0.2.*
+langchain-openai==0.2.*
+langchain-chroma>=0.1.2
+chromadb>=0.4.0,<0.6.0
+tokenizers>=0.21.0
+pypdf>=4.0.0
+python-dotenv
+
+# --- HTTP service ---
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.9
+
+# --- tracing (exports to a standalone Phoenix server; optional at runtime) ---
+arize-phoenix-otel>=0.6
+openinference-instrumentation-langchain>=0.1.30

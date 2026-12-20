@@ -10,14 +10,14 @@ The user needs a self-correcting, agentic RAG pipeline where retrieval quality i
 
 ## Solution
 
-A LangGraph state-machine-driven RAG pipeline implementing the Corrective RAG (CRAG) pattern over a closed corpus of user-uploaded PDFs. The graph routes queries through retrieval → relevance grading → conditional reformulation or generation, with a hard iteration cap that terminates in a structured "not found" response rather than a web search fallback. Arize Phoenix provides full OpenTelemetry-based observability of every node execution. Ragas evaluates pipeline quality across four metrics against a synthetic golden dataset. A Streamlit UI ties ingestion, querying, and debug visibility into a single local interface.
+A LangGraph state-machine-driven RAG pipeline implementing the Corrective RAG (CRAG) pattern over a closed corpus of user-uploaded PDFs. The graph routes queries through retrieval → relevance grading → conditional reformulation or generation, with a hard iteration cap that terminates in a structured "not found" response rather than a web search fallback. Arize Phoenix provides full OpenTelemetry-based observability of every node execution. Ragas evaluates pipeline quality across four metrics against a synthetic golden dataset. A FastAPI backend and Next.js UI tie ingestion, querying, and debug visibility into a single local interface.
 
 ---
 
 ## User Stories
 
 ### Ingestion
-1. As a user, I want to upload multiple PDF files via a drag-and-drop interface in the Streamlit UI, so that I can populate the knowledge base without running command-line scripts.
+1. As a user, I want to upload multiple PDF files via a drag-and-drop interface in the web UI, so that I can populate the knowledge base without running command-line scripts.
 2. As a user, I want the system to display a per-file success or failure status after upload, so that I know exactly which PDFs were ingested and which were skipped.
 3. As a user, I want re-uploading the same PDF to be a no-op, so that I don't accidentally create duplicate chunks that skew retrieval quality.
 4. As a user, I want to see a clear error message when a PDF cannot be parsed (corrupted, scanned, password-protected), so that I know the file was skipped rather than silently excluded.
@@ -35,7 +35,7 @@ A LangGraph state-machine-driven RAG pipeline implementing the Corrective RAG (C
 14. As a user, I want a "not found" response when all reformulation attempts are exhausted, so that I receive an honest answer rather than a hallucinated one.
 15. As a user, I want the "not found" response to include the best relevance score achieved and the judge's reason, so that I understand why the query failed and can rephrase it manually.
 
-### Streamlit UI
+### Web UI (FastAPI + Next.js)
 16. As a user, I want the final generated answer displayed prominently at the top of the response area, so that I can read the answer without scrolling through debug information.
 17. As a user, I want a collapsible "Debug / Trace" panel beneath the answer showing the retrieved chunks with their individual grade scores, so that I can inspect what evidence supported the answer.
 18. As a user, I want the debug panel to show the reformulation history (original query → each reformulated query), so that I can understand how the pipeline transformed my input.
@@ -97,7 +97,7 @@ A LangGraph state-machine-driven RAG pipeline implementing the Corrective RAG (C
 - Generator (`generate`): `gpt-4o` — highest output quality, hallucination resistance.
 
 ### Observability
-- Phoenix launched in-process via `px.launch_app(notebook_environment="streamlit")` at Streamlit startup on `PHOENIX_PORT` (default 6006). Traces persisted to `PHOENIX_TRACE_DIR`.
+- Phoenix launched in-process via `px.launch_app(notebook_environment="streamlit")` at FastAPI startup on `PHOENIX_PORT` (default 6006). Traces persisted to `PHOENIX_TRACE_DIR`.
 - Auto-instrumented via `openinference-instrumentation-langchain` `LangChainInstrumentor().instrument()` — captures all LLM calls, retriever calls, and LangGraph node spans without manual span wrapping.
 - `GradeResult.score` and `GradeResult.reason` attached as span attributes so Phoenix traces are filterable by quality tier.
 
@@ -108,7 +108,7 @@ A LangGraph state-machine-driven RAG pipeline implementing the Corrective RAG (C
 - Pass/fail table printed to stdout with columns: metric name, score, threshold, pass/fail.
 
 ### Environment & Dependencies
-- Python 3.11. Key pins: `langchain==0.3.x`, `langgraph==0.2.x`, `langchain-openai==0.2.x`, `langchain-community==0.3.x`, `chromadb==0.5.x`, `arize-phoenix==4.x`, `openinference-instrumentation-langchain==0.1.x`, `ragas==0.1.x`, `streamlit==1.38.x`, `pypdf==4.x`.
+- Python 3.11. Key pins: `langchain==0.3.x`, `langgraph==0.2.x`, `langchain-openai==0.2.x`, `langchain-community==0.3.x`, `chromadb==0.5.x`, `arize-phoenix==4.x`, `openinference-instrumentation-langchain==0.1.x`, `ragas==0.1.x`, `fastapi`, `uvicorn`, Next.js 15 (frontend), `pypdf==4.x`.
 - Required env vars: `OPENAI_API_KEY`, `CHROMA_PERSIST_DIR` (default `./chroma_db`), `PHOENIX_PORT` (default `6006`), `PHOENIX_TRACE_DIR` (default `./phoenix_traces`).
 
 ---
@@ -147,7 +147,7 @@ The natural build order follows the data flow — each layer depends on the one 
 3. **LangGraph nodes** — depend on the state schema (step 1) and a populated Chroma store (step 2). Each node can be implemented and unit-tested independently since they are pure state-in / state-out functions.
 4. **Graph assembly & routing** — depends on all nodes existing. The routing function `route_after_grading` is a pure function that can be tested before the full graph is wired.
 5. **Observability setup** — depends on the graph existing (instruments it). Can be added as a thin wrapper after the graph runs end-to-end.
-6. **Streamlit UI** — depends on ingestion (step 2) and the compiled graph (step 4). Built last since it is purely a presentation layer over already-tested logic.
+6. **FastAPI backend + Next.js UI** — depends on ingestion (step 2) and the compiled graph (step 4). Built last since it is purely a presentation layer over already-tested logic.
 7. **Evaluation** — depends on ingestion (step 2) and the compiled graph (step 4). Can be developed in parallel with the UI once the graph is functional. Golden dataset generation (Ragas `TestsetGenerator`) requires an ingested corpus, so ingestion must be complete first.
 
 ---
@@ -158,7 +158,7 @@ The natural build order follows the data flow — each layer depends on the one 
 - **OCR for scanned PDFs** — adds a heavy Tesseract dependency for an edge case on a 50-doc corpus. Scanned PDFs are surfaced as parse errors.
 - **Multi-turn conversation / chat history** — each query is stateless. Conversational context management is a future concern.
 - **Authentication or access control** — local-only deployment for a portfolio project. No multi-user or production hosting.
-- **Cloud deployment** — Streamlit Community Cloud, Docker, or any hosted environment. `streamlit run app.py` on localhost is the only supported run mode.
+- **Cloud deployment** — Docker or any hosted environment. `uvicorn app:app` plus `npm run dev` on localhost is the only supported run mode.
 - **CI/CD integration for evaluation** — `eval.py` is a manual on-demand script. Automated evaluation gates are a future concern.
 - **Hybrid search (BM25 + semantic)** — pure vector similarity retrieval. Keyword search fusion is a future optimization.
 - **Multi-format corpus** — PDF only. HTML, markdown, Word, and other formats are out of scope.

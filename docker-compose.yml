@@ -1,0 +1,55 @@
+# Production-style stack. Only the frontend (BFF) and the Phoenix UI are published,
+# and Phoenix is bound to localhost. The backend is reachable solely on the internal
+# network, behind the shared API key.
+#
+#   cp .env.example .env     # set OPENAI_API_KEY and BACKEND_API_KEY (16+ chars)
+#   docker compose up --build
+services:
+  phoenix:
+    # Pin a specific version tag for reproducible deploys.
+    image: arizephoenix/phoenix:latest
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+      # Phoenix >=9 enables auth by default; the backend exports unauthenticated
+      # over the private compose network and the UI is bound to localhost only.
+      PHOENIX_ENABLE_AUTH: "false"
+    volumes:
+      - phoenix_data:/mnt/data
+    ports:
+      - "127.0.0.1:6006:6006" # Phoenix UI, bound to localhost only
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    environment:
+      APP_ENV: production
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in .env}
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY (16+ chars) in .env}
+      PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:6006/v1/traces
+      PHOENIX_PUBLIC_URL: ${PHOENIX_PUBLIC_URL:-http://localhost:6006}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - crag_state:/app/state
+    depends_on:
+      - phoenix
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      NODE_ENV: production
+      BACKEND_URL: http://backend:8000
+      BACKEND_API_KEY: ${BACKEND_API_KEY:?set BACKEND_API_KEY (16+ chars) in .env}
+      LOG_LEVEL: ${FRONTEND_LOG_LEVEL:-info}
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  crag_state:
+  phoenix_data:

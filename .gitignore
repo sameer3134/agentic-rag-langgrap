@@ -1,14 +1,26 @@
+# Secrets
 .env
-chroma_db/
-phoenix_traces/
-data/uploads/*
-!data/uploads/.gitkeep
-data/golden_dataset.json
+.env.local
+
+# Python / backend
 __pycache__/
 *.pyc
 *.pyo
 .venv/
 venv/
+.pytest_cache/
+.coverage
+htmlcov/
+backend/chroma_db/
+backend/phoenix_traces/
+backend/data/uploads/*
+!backend/data/uploads/.gitkeep
+backend/data/golden_dataset.json
+
+# Node / frontend
 node_modules/
-package.json
-package-lock.json
+.next/
+out/
+coverage/
+*.tsbuildinfo
+next-env.d.ts

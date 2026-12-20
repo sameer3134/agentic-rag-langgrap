@@ -1,0 +1,6 @@
+-r requirements.txt
+-r requirements-eval.txt
+httpx
+pytest
+pytest-cov
+pytest-mock

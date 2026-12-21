@@ -31,6 +31,14 @@ THRESHOLD_CONTEXT_PRECISION: float = 0.75
 GOLDEN_DATASET_PATH = Path("data/golden_dataset.json")
 GOLDEN_DATASET_SIZE = 50
 
+# Ragas defaults to up to 16 concurrent LLM calls (ragas.run_config.RunConfig).
+# On a free-tier provider (e.g. Groq) that triggers per-minute/concurrency
+# throttling, which surfaces as silent TimeoutErrors — samples get dropped as
+# NaN instead of failing loudly, quietly skewing results on top of whatever
+# the pipeline actually did. Lower concurrency trades speed for a clean run;
+# it does nothing for a *daily* request cap, only for this throttling noise.
+RAGAS_MAX_WORKERS = 2
+
 EVAL_USER = os.getenv("EVAL_USER", "").strip()  # workspace whose documents are evaluated
 
 THRESHOLDS: dict[str, float] = {
@@ -152,6 +160,7 @@ def load_or_generate_golden_dataset() -> list[dict]:
             "No documents found in Chroma. Ingest PDFs before running eval."
         )
 
+    from ragas.run_config import RunConfig
     from ragas.testset import TestsetGenerator
 
     # Ragas 0.2 API: one LLM + one embedding model (0.1 used generator/critic LLMs).
@@ -160,7 +169,7 @@ def load_or_generate_golden_dataset() -> list[dict]:
         embedding_model=_embedding_model(),
     )
     testset = generator.generate_with_langchain_docs(
-        docs, testset_size=GOLDEN_DATASET_SIZE
+        docs, testset_size=GOLDEN_DATASET_SIZE, run_config=RunConfig(max_workers=RAGAS_MAX_WORKERS)
     )
     dataset_rows = [
         {"question": row["user_input"], "ground_truth": row["reference"]}
@@ -260,6 +269,7 @@ def run_evaluation(rows: list[dict]) -> dict[str, float]:
         context_precision,
     )
     from ragas.dataset_schema import EvaluationDataset, SingleTurnSample
+    from ragas.run_config import RunConfig
 
     samples = [
         SingleTurnSample(
@@ -277,6 +287,7 @@ def run_evaluation(rows: list[dict]) -> dict[str, float]:
         metrics=[faithfulness, context_recall, answer_relevancy, context_precision],
         llm=_chat_model(0),
         embeddings=_embedding_model(),
+        run_config=RunConfig(max_workers=RAGAS_MAX_WORKERS),
     )
 
     return {

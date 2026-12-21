@@ -12,9 +12,11 @@ import math
 import sys
 import types
 from dataclasses import dataclass
+from unittest.mock import MagicMock
 
 import pytest
 
+import config
 import eval as ev
 
 
@@ -46,22 +48,18 @@ def _module(name, **attrs):
 
 
 @pytest.fixture
-def fake_openai(monkeypatch):
-    class ChatOpenAI:
-        def __init__(self, model):
-            self.model = model
-
-    class OpenAIEmbeddings:
-        def __init__(self, model):
-            self.model = model
-
-    monkeypatch.setitem(
-        sys.modules, "langchain_openai", _module("langchain_openai", ChatOpenAI=ChatOpenAI, OpenAIEmbeddings=OpenAIEmbeddings)
-    )
+def fake_models(monkeypatch):
+    """Stands in for eval.py's provider-aware _chat_model / _embedding_model,
+    which are tested on their own in TestProviderFactories below."""
+    llm, embeddings = object(), object()
+    monkeypatch.setattr(ev, "_chat_model", lambda temperature=0: llm)
+    monkeypatch.setattr(ev, "_embedding_model", lambda: embeddings)
+    return llm, embeddings
 
 
 class TestGoldenDatasetGeneration:
-    def test_uses_ragas_02_signatures_and_maps_rows(self, tmp_path, monkeypatch, fake_openai):
+    def test_uses_ragas_02_signatures_and_maps_rows(self, tmp_path, monkeypatch, fake_models):
+        llm, embeddings = fake_models
         calls = {}
 
         class Testset:
@@ -71,7 +69,7 @@ class TestGoldenDatasetGeneration:
         class TestsetGenerator:
             @classmethod
             def from_langchain(cls, llm, embedding_model, knowledge_graph=None):
-                calls["llm"], calls["emb"] = llm.model, embedding_model.model
+                calls["llm"], calls["emb"] = llm, embedding_model
                 return cls()
 
             def generate_with_langchain_docs(self, documents, testset_size, **kwargs):
@@ -94,8 +92,8 @@ class TestGoldenDatasetGeneration:
         ]
         assert json.loads(path.read_text()) == rows
         assert calls == {
-            "llm": "gpt-4o",
-            "emb": "text-embedding-3-small",
+            "llm": llm,
+            "emb": embeddings,
             "docs": ["doc"],
             "size": ev.GOLDEN_DATASET_SIZE,
         }
@@ -109,8 +107,9 @@ class TestGoldenDatasetGeneration:
 
 class TestRunEvaluation:
     def _install(self, monkeypatch, scores, seen):
-        def evaluate(dataset, metrics):
+        def evaluate(dataset, metrics, llm, embeddings):
             seen["dataset"], seen["metrics"] = dataset, metrics
+            seen["llm"], seen["embeddings"] = llm, embeddings
             return FakeResult(scores)
 
         monkeypatch.setitem(sys.modules, "ragas", _module("ragas", evaluate=evaluate))
@@ -131,7 +130,8 @@ class TestRunEvaluation:
             _module("ragas.dataset_schema", EvaluationDataset=FakeDataset, SingleTurnSample=FakeSample),
         )
 
-    def test_averages_per_sample_scores_and_ignores_nan(self, monkeypatch):
+    def test_averages_per_sample_scores_and_ignores_nan(self, monkeypatch, fake_models):
+        llm, embeddings = fake_models
         seen: dict = {}
         scores = {
             "faithfulness": [1.0, 0.5, math.nan],
@@ -155,12 +155,13 @@ class TestRunEvaluation:
         }
         assert list(result) == list(ev.THRESHOLDS)  # keys line up with the pass/fail table
         assert seen["metrics"] == ["f", "cr", "ar", "cp"]
+        assert (seen["llm"], seen["embeddings"]) == (llm, embeddings)  # same provider as the app
         first = seen["dataset"].samples[0]
         assert (first.user_input, first.response, first.retrieved_contexts, first.reference) == (
             "q", "a", ["c"], "g",
         )
 
-    def test_metric_with_only_nan_scores_fails_loudly(self, monkeypatch):
+    def test_metric_with_only_nan_scores_fails_loudly(self, monkeypatch, fake_models):
         scores = {k: [math.nan] for k in ("faithfulness", "context_recall", "answer_relevancy", "context_precision")}
         self._install(monkeypatch, scores, {})
         with pytest.raises(RuntimeError, match="no valid scores"):
@@ -169,3 +170,56 @@ class TestRunEvaluation:
 
 def test_mean_score_plain_average():
     assert ev._mean_score([0.0, 1.0]) == 0.5
+
+
+class TestProviderFactories:
+    """_chat_model / _embedding_model route eval.py onto the same
+    LLM_PROVIDER / EMBEDDING_PROVIDER as the rest of the app, so eval doesn't
+    always need an OpenAI account to run."""
+
+    def test_chat_model_delegates_to_graph_nodes_chat_with_generator_model(self, monkeypatch):
+        import graph.nodes as nodes_mod
+
+        fake_chat = MagicMock()
+        monkeypatch.setattr(nodes_mod, "_chat", fake_chat)
+
+        result = ev._chat_model(0.2)
+
+        fake_chat.assert_called_once_with(config.GENERATOR_MODEL, 0.2)
+        assert result is fake_chat.return_value
+
+    def test_embedding_model_defaults_to_openai(self, monkeypatch):
+        monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+        openai_embeddings = MagicMock()
+        monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", openai_embeddings)
+
+        result = ev._embedding_model()
+
+        openai_embeddings.assert_called_once_with(model=config.EMBEDDING_MODEL)
+        assert result is openai_embeddings.return_value
+
+    def test_embedding_model_uses_local_when_configured(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+        hf_embeddings = MagicMock()
+        monkeypatch.setitem(
+            sys.modules, "langchain_huggingface", _module("langchain_huggingface", HuggingFaceEmbeddings=hf_embeddings)
+        )
+
+        result = ev._embedding_model()
+
+        hf_embeddings.assert_called_once_with(model_name=config.LOCAL_EMBEDDING_MODEL)
+        assert result is hf_embeddings.return_value
+
+    def test_embedding_model_uses_gemini_when_configured(self, monkeypatch):
+        monkeypatch.setenv("EMBEDDING_PROVIDER", "gemini")
+        gemini_embeddings = MagicMock()
+        monkeypatch.setitem(
+            sys.modules,
+            "langchain_google_genai",
+            _module("langchain_google_genai", GoogleGenerativeAIEmbeddings=gemini_embeddings),
+        )
+
+        result = ev._embedding_model()
+
+        gemini_embeddings.assert_called_once_with(model=config.GEMINI_EMBEDDING_MODEL)
+        assert result is gemini_embeddings.return_value

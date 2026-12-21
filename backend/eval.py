@@ -72,21 +72,52 @@ def print_results_table(scores: dict[str, float]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Provider-aware model factories (mirrors ingest.py / graph/nodes.py so eval
+# runs on the same LLM_PROVIDER / EMBEDDING_PROVIDER as the app itself —
+# otherwise this script always needed an OpenAI account to run at all).
+# ---------------------------------------------------------------------------
+
+def _chat_model(temperature: float = 0.0):
+    """A chat model for test-generation and Ragas judging, routed the same way
+    as the app's own generator (graph.nodes._chat with GENERATOR_MODEL)."""
+    from config import GENERATOR_MODEL
+    from graph.nodes import _chat
+
+    return _chat(GENERATOR_MODEL, temperature)
+
+
+def _embedding_model():
+    """Must match ingest.py's _get_vectorstore() / graph/nodes.py's _vs() for
+    the configured EMBEDDING_PROVIDER, or this reads a collection embedded
+    with a different model than it queries against."""
+    from config import EMBEDDING_MODEL, GEMINI_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL, get_settings
+
+    provider = get_settings().embedding_provider
+    if provider == "local":
+        from langchain_huggingface import HuggingFaceEmbeddings
+        return HuggingFaceEmbeddings(model_name=LOCAL_EMBEDDING_MODEL)
+    if provider == "gemini":
+        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        return GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL)
+    from langchain_openai import OpenAIEmbeddings
+    return OpenAIEmbeddings(model=EMBEDDING_MODEL)
+
+
+# ---------------------------------------------------------------------------
 # Document loading
 # ---------------------------------------------------------------------------
 
 def _load_documents_from_chroma() -> list:
     """Load all Document objects from the persisted Chroma collection."""
     from langchain_chroma import Chroma
-    from langchain_openai import OpenAIEmbeddings
     from langchain_core.documents import Document
 
-    from config import EMBEDDING_MODEL, get_settings
+    from config import get_settings
     from workspace import collection_name_for
 
     vectorstore = Chroma(
         collection_name=collection_name_for(EVAL_USER),
-        embedding_function=OpenAIEmbeddings(model=EMBEDDING_MODEL),
+        embedding_function=_embedding_model(),
         persist_directory=get_settings().chroma_persist_dir,
     )
     raw = vectorstore.get(include=["documents", "metadatas"])
@@ -122,12 +153,11 @@ def load_or_generate_golden_dataset() -> list[dict]:
         )
 
     from ragas.testset import TestsetGenerator
-    from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
     # Ragas 0.2 API: one LLM + one embedding model (0.1 used generator/critic LLMs).
     generator = TestsetGenerator.from_langchain(
-        llm=ChatOpenAI(model="gpt-4o"),
-        embedding_model=OpenAIEmbeddings(model="text-embedding-3-small"),
+        llm=_chat_model(0),
+        embedding_model=_embedding_model(),
     )
     testset = generator.generate_with_langchain_docs(
         docs, testset_size=GOLDEN_DATASET_SIZE
@@ -245,6 +275,8 @@ def run_evaluation(rows: list[dict]) -> dict[str, float]:
     result = evaluate(
         dataset=dataset,
         metrics=[faithfulness, context_recall, answer_relevancy, context_precision],
+        llm=_chat_model(0),
+        embeddings=_embedding_model(),
     )
 
     return {

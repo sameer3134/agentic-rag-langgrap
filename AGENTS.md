@@ -23,7 +23,7 @@ frontend/   Next.js (App Router, TypeScript): the UI and the BFF (app/api/*/rout
 | Ingestion, graph, observability | `backend/ingest.py`, `backend/graph/`, `backend/observability.py` | Implemented |
 | FastAPI HTTP layer | `backend/api/main.py`, `backend/app.py` | Implemented (PR #5) |
 | Next.js UI + BFF | `frontend/` | Implemented (PR #5) |
-| Ragas eval | `backend/eval.py` | Present (from master) but unverified end to end; excluded from the coverage gate |
+| Ragas eval | `backend/eval.py` | Ran end to end for real (Groq + Gemini, no OpenAI); code path works, thresholds not met on a tiny test corpus — see below. Excluded from the coverage gate |
 | User workspaces | `backend/workspace.py`, `frontend/lib/user.ts`, `components/UserGate.tsx` | Implemented |
 
 Work is split into one PR per branch. The order and dependencies are in `agentic-crag-pipeline.csv`. Per-PR specs are in `issues/2026/06/agentic-crag-pipeline/`. Stay in scope of the PR you are on, and don't implement a stub that belongs to a later PR.
@@ -101,7 +101,7 @@ Don't change these without updating the PRD and tests:
 
 - Only the latest `reformulated_query` is kept in state, so the debug panel shows original → latest, not every intermediate reformulation.
 
-- `eval.py` targets the Ragas **0.2** API (`requirements-eval.txt` pins `ragas==0.2.*`). Its call shapes were checked against real ragas 0.2.15 in a clean venv with the backend's pins and are pinned by `tests/test_eval_ragas.py`, but it has **never run end to end** (needs a funded OpenAI key and an ingested workspace).
+- `eval.py` targets the Ragas **0.2** API (`requirements-eval.txt` pins `ragas==0.2.*`). It's provider-aware like the rest of the app: `_chat_model()` / `_embedding_model()` route it onto `LLM_PROVIDER` / `EMBEDDING_PROVIDER`, so it no longer needs an OpenAI account to run. `TestsetGenerator.generate_with_langchain_docs` needs `rapidfuzz` at runtime despite Ragas not declaring it as a dependency (`requirements-eval.txt` pins it; `ImportError` otherwise). **Ran end to end for real** against a Groq + Gemini workspace: test-set generation, the full pipeline, and Ragas judging all completed and printed the pass/fail table. Scores did not meet the thresholds (0/4) on that run, but the setup doesn't support reading anything into that: a 3-page synthetic PDF, Groq's free-tier concurrency causing `TimeoutError` on roughly a third of the judging calls (silently dropped as NaN, which skews an already tiny 6-question sample), and Groq's open-weight judge model being weaker than the GPT-4o this was originally calibrated against. Re-run against a real corpus with `LLM_PROVIDER=openai`/`EMBEDDING_PROVIDER=openai` (or a funded Groq tier) before drawing any conclusion about pipeline quality from these thresholds.
 - The PRD asks for `GradeResult.score` and `reason` as **Phoenix span attributes**. Only auto-instrumentation is in place, so this is not done explicitly yet.
 - `.gitignore` already covers `backend/chroma_db/`, `backend/phoenix_traces/`, `backend/data/golden_dataset.json`, `.env*` and uploads. Never commit these.
 - Frontend vitest runs with `coverage.all: false` because Windows reports files under two drive-letter casings and produces phantom 0% rows. Every source file is imported by a test; keep it that way.

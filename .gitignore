@@ -15,7 +15,7 @@ backend/chroma_db/
 backend/phoenix_traces/
 backend/data/uploads/*
 !backend/data/uploads/.gitkeep
-backend/data/golden_dataset.json
+backend/data/golden_dataset_*.json
 
 # Node / frontend
 node_modules/

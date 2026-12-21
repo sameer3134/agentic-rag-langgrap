@@ -4,9 +4,10 @@ Usage:
     EVAL_USER="Alice" python eval.py     # evaluates Alice's workspace
 
 Generates a ~50-question golden dataset from the ingested Chroma corpus on
-first run (saved to data/golden_dataset.json). Subsequent runs load the saved
-dataset. Invokes the CRAG graph for each question, evaluates with Ragas, and
-prints a pass/fail table.
+first run for a given EVAL_USER (saved to data/golden_dataset_<slug>.json,
+one file per workspace). Subsequent runs for that same EVAL_USER load the
+saved dataset. Invokes the CRAG graph for each question, evaluates with
+Ragas, and prints a pass/fail table.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ THRESHOLD_CONTEXT_RECALL: float = 0.80
 THRESHOLD_ANSWER_RELEVANCY: float = 0.80
 THRESHOLD_CONTEXT_PRECISION: float = 0.75
 
-GOLDEN_DATASET_PATH = Path("data/golden_dataset.json")
+GOLDEN_DATASET_DIR = Path("data")
 GOLDEN_DATASET_SIZE = 50
 
 # Ragas defaults to up to 16 concurrent LLM calls (ragas.run_config.RunConfig).
@@ -140,17 +141,31 @@ def _load_documents_from_chroma() -> list:
 # Golden dataset
 # ---------------------------------------------------------------------------
 
+def _golden_dataset_path() -> Path:
+    """Per-user path for the cached golden dataset.
+
+    Scoped by EVAL_USER (and validated by workspace_slug as a side effect:
+    an empty/invalid EVAL_USER fails here, before ever touching a cached
+    file) so switching EVAL_USER can't silently reuse another workspace's
+    cached test questions against the wrong documents.
+    """
+    from workspace import workspace_slug
+
+    return GOLDEN_DATASET_DIR / f"golden_dataset_{workspace_slug(EVAL_USER)}.json"
+
+
 def load_or_generate_golden_dataset() -> list[dict]:
     """
     Return the golden dataset as a list of dicts with keys: question, ground_truth.
 
-    On first call: generates via Ragas TestsetGenerator and saves to
-    GOLDEN_DATASET_PATH.
-    On subsequent calls: loads from GOLDEN_DATASET_PATH without regenerating.
+    On first call for this EVAL_USER: generates via Ragas TestsetGenerator and
+    saves to _golden_dataset_path(). On subsequent calls: loads from there
+    without regenerating.
     """
-    if GOLDEN_DATASET_PATH.exists():
-        print(f"[eval] Loading golden dataset from {GOLDEN_DATASET_PATH}")
-        with GOLDEN_DATASET_PATH.open() as f:
+    path = _golden_dataset_path()
+    if path.exists():
+        print(f"[eval] Loading golden dataset from {path}")
+        with path.open() as f:
             return json.load(f)
 
     print(f"[eval] Generating golden dataset ({GOLDEN_DATASET_SIZE} questions) ...")
@@ -176,10 +191,10 @@ def load_or_generate_golden_dataset() -> list[dict]:
         for row in testset.to_list()
     ]
 
-    GOLDEN_DATASET_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with GOLDEN_DATASET_PATH.open("w") as f:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
         json.dump(dataset_rows, f, indent=2)
-    print(f"[eval] Golden dataset saved to {GOLDEN_DATASET_PATH}")
+    print(f"[eval] Golden dataset saved to {path}")
 
     return dataset_rows
 
@@ -314,8 +329,11 @@ def main() -> None:
     """Orchestrate the full evaluation pipeline."""
     try:
         dataset = load_or_generate_golden_dataset()
-    except (RuntimeError, ValueError) as exc:  # ValueError: EVAL_USER missing/invalid
+    except ValueError as exc:  # EVAL_USER missing/invalid (workspace_slug)
         print(f"[eval] ERROR: {exc} (set EVAL_USER to the workspace name)", file=sys.stderr)
+        sys.exit(0)
+    except RuntimeError as exc:  # e.g. no documents in Chroma, or Ragas's own errors
+        print(f"[eval] ERROR: {exc}", file=sys.stderr)
         sys.exit(0)
 
     print(f"[eval] Running pipeline on {len(dataset)} questions ...")

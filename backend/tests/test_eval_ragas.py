@@ -88,7 +88,7 @@ class TestGoldenDatasetGeneration:
             sys.modules, "ragas.run_config", _module("ragas.run_config", RunConfig=FakeRunConfig)
         )
         path = tmp_path / "data" / "golden.json"
-        monkeypatch.setattr(ev, "GOLDEN_DATASET_PATH", path)
+        monkeypatch.setattr(ev, "_golden_dataset_path", lambda: path)
         monkeypatch.setattr(ev, "_load_documents_from_chroma", lambda: ["doc"])
 
         rows = ev.load_or_generate_golden_dataset()
@@ -104,7 +104,7 @@ class TestGoldenDatasetGeneration:
         assert calls["run_config"].max_workers == ev.RAGAS_MAX_WORKERS
 
     def test_no_documents_raises(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(ev, "GOLDEN_DATASET_PATH", tmp_path / "none.json")
+        monkeypatch.setattr(ev, "_golden_dataset_path", lambda: tmp_path / "none.json")
         monkeypatch.setattr(ev, "_load_documents_from_chroma", lambda: [])
         with pytest.raises(RuntimeError, match="No documents"):
             ev.load_or_generate_golden_dataset()

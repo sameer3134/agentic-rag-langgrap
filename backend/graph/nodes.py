@@ -151,7 +151,10 @@ def make_nodes(collection_name: str) -> dict[str, Any]:
 
     def reformulate_query(state: CRAGState) -> dict:
         from langchain_core.messages import HumanMessage, SystemMessage
-        best_fail = max(state["grade_results"], key=lambda r: r["score"])
+        # default=None: retrieval can legitimately return zero documents (e.g.
+        # an empty or not-yet-ingested collection), leaving grade_results empty.
+        best_fail = max(state["grade_results"], key=lambda r: r["score"], default=None)
+        closest_match_reason = best_fail["reason"] if best_fail else "no documents were retrieved"
         response = _reform_llm().invoke([
             SystemMessage(content=(
                 "You are a query reformulator. The user's question failed to retrieve relevant documents. "
@@ -160,7 +163,7 @@ def make_nodes(collection_name: str) -> dict[str, Any]:
             )),
             HumanMessage(content=(
                 f"Original question: {state['query']}\n"
-                f"Closest match reason: {best_fail['reason']}\n"
+                f"Closest match reason: {closest_match_reason}\n"
                 "Reformulated question:"
             )),
         ])

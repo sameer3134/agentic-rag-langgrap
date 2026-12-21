@@ -48,11 +48,45 @@ def test_documents_are_loaded_from_the_users_collection(monkeypatch):
     assert [d.page_content for d in docs] == ["t1", "t2"]
 
 
-def test_main_explains_missing_eval_user(monkeypatch, capsys, tmp_path):
+def test_main_explains_missing_eval_user(monkeypatch, capsys):
     monkeypatch.setattr(eval_script, "EVAL_USER", "")
-    monkeypatch.setattr(eval_script, "GOLDEN_DATASET_PATH", tmp_path / "missing.json")
 
     with pytest.raises(SystemExit):
         eval_script.main()
 
     assert "set EVAL_USER" in capsys.readouterr().err
+
+
+def test_main_reports_other_runtime_errors_without_the_eval_user_hint(monkeypatch, capsys):
+    """A RuntimeError unrelated to EVAL_USER (e.g. no documents in Chroma, or one
+    of Ragas's own errors) shouldn't be given a misleading 'set EVAL_USER' hint."""
+    monkeypatch.setattr(eval_script, "load_or_generate_golden_dataset", lambda: (_ for _ in ()).throw(
+        RuntimeError("Documents appear to be too short")
+    ))
+
+    with pytest.raises(SystemExit):
+        eval_script.main()
+
+    err = capsys.readouterr().err
+    assert "Documents appear to be too short" in err
+    assert "set EVAL_USER" not in err
+
+
+def test_golden_dataset_path_is_scoped_per_user(monkeypatch):
+    """Switching EVAL_USER must not silently reuse another workspace's cached
+    golden dataset against the wrong documents."""
+    monkeypatch.setattr(eval_script, "EVAL_USER", "Alice B")
+    alice_path = eval_script._golden_dataset_path()
+
+    monkeypatch.setattr(eval_script, "EVAL_USER", "Bob")
+    bob_path = eval_script._golden_dataset_path()
+
+    assert alice_path != bob_path
+    assert "alice_b" in alice_path.name
+    assert "bob" in bob_path.name
+
+
+def test_golden_dataset_path_rejects_missing_eval_user(monkeypatch):
+    monkeypatch.setattr(eval_script, "EVAL_USER", "")
+    with pytest.raises(ValueError, match="required"):
+        eval_script._golden_dataset_path()

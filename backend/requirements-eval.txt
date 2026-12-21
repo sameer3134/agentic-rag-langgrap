@@ -2,3 +2,6 @@
 # eval.py targets the Ragas 0.2 API; 0.1 and 0.3+ are incompatible.
 ragas==0.2.*
 datasets
+# ragas's TestsetGenerator needs this at runtime (ImportError otherwise) but
+# doesn't declare it as a dependency. Confirmed with a real run.
+rapidfuzz

@@ -72,13 +72,20 @@ class TestGoldenDatasetGeneration:
                 calls["llm"], calls["emb"] = llm, embedding_model
                 return cls()
 
-            def generate_with_langchain_docs(self, documents, testset_size, **kwargs):
-                calls["docs"], calls["size"] = documents, testset_size
+            def generate_with_langchain_docs(self, documents, testset_size, run_config=None, **kwargs):
+                calls["docs"], calls["size"], calls["run_config"] = documents, testset_size, run_config
                 return Testset()
+
+        class FakeRunConfig:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
 
         monkeypatch.setitem(sys.modules, "ragas", _module("ragas"))
         monkeypatch.setitem(
             sys.modules, "ragas.testset", _module("ragas.testset", TestsetGenerator=TestsetGenerator)
+        )
+        monkeypatch.setitem(
+            sys.modules, "ragas.run_config", _module("ragas.run_config", RunConfig=FakeRunConfig)
         )
         path = tmp_path / "data" / "golden.json"
         monkeypatch.setattr(ev, "GOLDEN_DATASET_PATH", path)
@@ -91,12 +98,10 @@ class TestGoldenDatasetGeneration:
             {"question": "Q2?", "ground_truth": "A2"},
         ]
         assert json.loads(path.read_text()) == rows
-        assert calls == {
-            "llm": llm,
-            "emb": embeddings,
-            "docs": ["doc"],
-            "size": ev.GOLDEN_DATASET_SIZE,
-        }
+        assert (calls["llm"], calls["emb"], calls["docs"], calls["size"]) == (llm, embeddings, ["doc"], ev.GOLDEN_DATASET_SIZE)
+        # low concurrency: Groq's free tier throttles concurrent requests, which
+        # otherwise surfaces as silently-dropped TimeoutErrors (see run below)
+        assert calls["run_config"].max_workers == ev.RAGAS_MAX_WORKERS
 
     def test_no_documents_raises(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ev, "GOLDEN_DATASET_PATH", tmp_path / "none.json")
@@ -107,10 +112,14 @@ class TestGoldenDatasetGeneration:
 
 class TestRunEvaluation:
     def _install(self, monkeypatch, scores, seen):
-        def evaluate(dataset, metrics, llm, embeddings):
+        def evaluate(dataset, metrics, llm, embeddings, run_config=None):
             seen["dataset"], seen["metrics"] = dataset, metrics
-            seen["llm"], seen["embeddings"] = llm, embeddings
+            seen["llm"], seen["embeddings"], seen["run_config"] = llm, embeddings, run_config
             return FakeResult(scores)
+
+        class FakeRunConfig:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
 
         monkeypatch.setitem(sys.modules, "ragas", _module("ragas", evaluate=evaluate))
         monkeypatch.setitem(
@@ -128,6 +137,9 @@ class TestRunEvaluation:
             sys.modules,
             "ragas.dataset_schema",
             _module("ragas.dataset_schema", EvaluationDataset=FakeDataset, SingleTurnSample=FakeSample),
+        )
+        monkeypatch.setitem(
+            sys.modules, "ragas.run_config", _module("ragas.run_config", RunConfig=FakeRunConfig)
         )
 
     def test_averages_per_sample_scores_and_ignores_nan(self, monkeypatch, fake_models):
@@ -156,6 +168,7 @@ class TestRunEvaluation:
         assert list(result) == list(ev.THRESHOLDS)  # keys line up with the pass/fail table
         assert seen["metrics"] == ["f", "cr", "ar", "cp"]
         assert (seen["llm"], seen["embeddings"]) == (llm, embeddings)  # same provider as the app
+        assert seen["run_config"].max_workers == ev.RAGAS_MAX_WORKERS  # avoids free-tier throttling noise
         first = seen["dataset"].samples[0]
         assert (first.user_input, first.response, first.retrieved_contexts, first.reference) == (
             "q", "a", ["c"], "g",

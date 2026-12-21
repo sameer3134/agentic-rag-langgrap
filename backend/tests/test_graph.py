@@ -98,6 +98,12 @@ class TestRouting:
         for i in (config.MAX_ITERATIONS, config.MAX_ITERATIONS + 1):
             assert route(make_state(grade_results=[grade(0.69)], iteration_count=i)) == "not_found"
 
+    def test_reformulate_when_retrieval_returned_zero_documents(self, route):
+        # Empty collection / nothing retrieved -> grade_results is empty too,
+        # not just all-failing. Must not crash and must still loop/stop normally.
+        assert route(make_state(grade_results=[], iteration_count=0)) == "reformulate_query"
+        assert route(make_state(grade_results=[], iteration_count=config.MAX_ITERATIONS)) == "not_found"
+
 
 # --------------------------------------------------------------------------- #
 # retrieve
@@ -189,6 +195,18 @@ class TestReformulate:
         nodes["reformulate_query"](state)
         nodes["reformulate_query"](state)
         assert llms.built == [(config.GRADER_MODEL, 0.3)]
+
+    def test_does_not_crash_when_retrieval_returned_zero_documents(self, llms):
+        """Regression: a real production 500 — ValueError: max() arg is an empty
+        sequence — when grade_results is empty (nothing was retrieved to grade),
+        not just all-failing. route_after_grading can still send this state here."""
+        llms.reformulator.invoke.return_value = MagicMock(content="  broader question  ")
+
+        out = make_nodes("c")["reformulate_query"](make_state(grade_results=[], iteration_count=0))
+
+        assert out == {"reformulated_query": "broader question", "iteration_count": 1}
+        prompt = llms.reformulator.invoke.call_args.args[0][1].content
+        assert "no documents were retrieved" in prompt
 
 
 # --------------------------------------------------------------------------- #
